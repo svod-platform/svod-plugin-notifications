@@ -1,0 +1,13 @@
+[package]
+name = "airegistry-plugin-notifications"
+version = "0.1.30"
+edition = "2024"
+
+# Плагин «Уведомления» — первый физический плагин-крейт платформы. Зависит только
+# от ядра: HTTP-хендлеры (list/read/clear) поверх порта Repo + реализация трейта
+# Plugin. Материализация уведомлений по событиям (record: email/адресаты) остаётся
+# в продукте (api::handlers::notifications) — она завязана на auth/настройки/email.
+[dependencies]
+airegistry-kernel = { path = "../../kernel" }
+axum = "0.8"
+utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
