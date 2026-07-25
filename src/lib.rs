@@ -5,6 +5,7 @@
 //! продукте (`api::handlers::notifications`) — она кросс-каттинг (email/адресаты,
 //! завязана на auth/настройки/email), а плагин отвечает за чтение/маршруты/тумблер.
 pub mod openapi;
+pub mod record;
 pub mod store;
 
 use axum::{Json, extract::State, http::StatusCode, routing::get};
