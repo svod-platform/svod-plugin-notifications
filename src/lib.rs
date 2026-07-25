@@ -4,10 +4,31 @@
 //! Материализация уведомлений по событиям жизненного цикла (`record`) живёт в
 //! продукте (`api::handlers::notifications`) — она кросс-каттинг (email/адресаты,
 //! завязана на auth/настройки/email), а плагин отвечает за чтение/маршруты/тумблер.
+pub mod openapi;
+pub mod store;
+
 use axum::{Json, extract::State, http::StatusCode, routing::get};
 
 use airegistry_kernel::AppState;
-use airegistry_kernel::domain::models::Notification;
+use axum::extract::FromRef;
+use std::sync::Arc;
+
+use crate::store::{NOTIFICATION_REPO, Notification, NotificationRepo};
+
+/// Контекст плагина: только СВОЙ порт, а не «всё хранилище».
+/// Собирается один раз из реестра служб; хендлеры получают его через `FromRef`.
+#[derive(Clone)]
+pub struct NotificationsCtx {
+    pub repo: Arc<dyn NotificationRepo>,
+}
+
+impl FromRef<AppState> for NotificationsCtx {
+    fn from_ref(p: &AppState) -> Self {
+        NotificationsCtx {
+            repo: p.require::<dyn NotificationRepo>(),
+        }
+    }
+}
 use airegistry_kernel::error::{ApiResult, AppError};
 use airegistry_kernel::plugin::{NavContribution, Plugin, PluginManifest};
 use airegistry_kernel::session::CurrentUser;
@@ -18,13 +39,13 @@ use airegistry_kernel::session::CurrentUser;
     responses((status = 200, body = [Notification]), (status = 401))
 )]
 pub async fn list_notifications(
-    State(state): State<AppState>,
+    State(cx): State<NotificationsCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<Notification>>> {
     if user.role.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    Ok(Json(state.list_notifications(&user.sub).await?))
+    Ok(Json(cx.repo.list_notifications(&user.sub).await?))
 }
 
 #[utoipa::path(
@@ -33,13 +54,13 @@ pub async fn list_notifications(
     responses((status = 204), (status = 401))
 )]
 pub async fn read_notifications(
-    State(state): State<AppState>,
+    State(cx): State<NotificationsCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<StatusCode> {
     if user.role.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    state.mark_notifications_read(&user.sub).await?;
+    cx.repo.mark_notifications_read(&user.sub).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -49,13 +70,13 @@ pub async fn read_notifications(
     responses((status = 204), (status = 401))
 )]
 pub async fn clear_notifications(
-    State(state): State<AppState>,
+    State(cx): State<NotificationsCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<StatusCode> {
     if user.role.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    state.clear_notifications(&user.sub).await?;
+    cx.repo.clear_notifications(&user.sub).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -69,7 +90,13 @@ impl Plugin for NotificationsPlugin {
             name: "Уведомления",
             deps: &[],
             default_enabled: true,
+            requires: &[NOTIFICATION_REPO],
+            provides: &[],
         }
+    }
+
+    fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
+        Some(<openapi::PluginApi as utoipa::OpenApi>::openapi())
     }
 
     fn routes(&self) -> axum::Router<AppState> {

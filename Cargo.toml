@@ -11,3 +11,7 @@ edition = "2024"
 airegistry-kernel = { path = "../../kernel" }
 axum = "0.8"
 utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
+serde = { version = "1", features = ["derive"] }
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+uuid = { version = "1", features = ["v4", "serde"] }
