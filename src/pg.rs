@@ -1,0 +1,169 @@
+//! Хранение уведомлений: своя таблица, свои запросы.
+//!
+//! Уведомления — блок платформы, но не всякий проект их держит именно так;
+//! поэтому и порт, и обе его реализации принадлежат плагину. Раньше строки и
+//! запросы лежали в общем репозитории продукта рядом с чужими портами.
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use diesel::prelude::*;
+use diesel_async::RunQueryDsl;
+use uuid::Uuid;
+
+use airegistry_kernel::error::ApiResult;
+use airegistry_kernel::storage::{PgPool, Storage, internal};
+
+use crate::store::{Notification, NotificationRepo};
+
+diesel::table! {
+notifications (id) {
+    id -> Uuid,
+    recipient -> Text,
+    code -> Text,
+    object_id -> Uuid,
+    message -> Text,
+    occurred_at -> Text,
+    read -> Bool,
+    created_at -> Timestamptz,
+}
+}
+
+/// Строка уведомления.
+#[derive(Queryable, Selectable, Insertable)]
+#[diesel(table_name = notifications, check_for_backend(diesel::pg::Pg))]
+struct NotifRow {
+    id: Uuid,
+    recipient: String,
+    code: String,
+    object_id: Uuid,
+    message: String,
+    occurred_at: String,
+    read: bool,
+}
+
+impl From<Notification> for NotifRow {
+    fn from(n: Notification) -> Self {
+        NotifRow {
+            id: n.id,
+            recipient: n.recipient,
+            code: n.code,
+            object_id: n.object_id,
+            message: n.message,
+            occurred_at: n.occurred_at,
+            read: n.read,
+        }
+    }
+}
+impl From<NotifRow> for Notification {
+    fn from(r: NotifRow) -> Self {
+        Notification {
+            id: r.id,
+            recipient: r.recipient,
+            code: r.code,
+            object_id: r.object_id,
+            message: r.message,
+            occurred_at: r.occurred_at,
+            read: r.read,
+        }
+    }
+}
+
+/// Уведомления в Postgres.
+pub struct PgNotifications {
+    pool: PgPool,
+}
+
+#[async_trait]
+impl NotificationRepo for PgNotifications {
+    async fn insert_notifications(&self, rows: Vec<Notification>) -> ApiResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let new_rows: Vec<NotifRow> = rows.into_iter().map(NotifRow::from).collect();
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        diesel::insert_into(notifications::table)
+            .values(&new_rows)
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn list_notifications(&self, recipient: &str) -> ApiResult<Vec<Notification>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let rows: Vec<NotifRow> = notifications::table
+            .filter(notifications::recipient.eq(recipient))
+            .select(NotifRow::as_select())
+            .order(notifications::created_at.desc())
+            .limit(50)
+            .load(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(rows.into_iter().map(Notification::from).collect())
+    }
+
+    async fn mark_notifications_read(&self, recipient: &str) -> ApiResult<()> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        diesel::update(notifications::table.filter(notifications::recipient.eq(recipient)))
+            .set(notifications::read.eq(true))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn clear_notifications(&self, recipient: &str) -> ApiResult<()> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        diesel::delete(notifications::table.filter(notifications::recipient.eq(recipient)))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+}
+
+/// Уведомления в памяти (демо и тесты).
+#[derive(Default)]
+pub struct MemNotifications {
+    rows: RwLock<Vec<Notification>>,
+}
+
+#[async_trait]
+impl NotificationRepo for MemNotifications {
+    async fn insert_notifications(&self, rows: Vec<Notification>) -> ApiResult<()> {
+        self.rows.write().unwrap().extend(rows);
+        Ok(())
+    }
+    async fn list_notifications(&self, recipient: &str) -> ApiResult<Vec<Notification>> {
+        let g = self.rows.read().unwrap();
+        // Свежие сначала: добавляются в конец, поэтому обходим в обратном порядке.
+        Ok(g.iter()
+            .rev()
+            .filter(|n| n.recipient == recipient)
+            .cloned()
+            .collect())
+    }
+    async fn mark_notifications_read(&self, recipient: &str) -> ApiResult<()> {
+        for n in self.rows.write().unwrap().iter_mut() {
+            if n.recipient == recipient {
+                n.read = true;
+            }
+        }
+        Ok(())
+    }
+    async fn clear_notifications(&self, recipient: &str) -> ApiResult<()> {
+        self.rows
+            .write()
+            .unwrap()
+            .retain(|n| n.recipient != recipient);
+        Ok(())
+    }
+}
+
+/// Реализация порта под выбранное хранилище.
+pub fn store(storage: &Storage) -> Arc<dyn NotificationRepo> {
+    match storage {
+        Storage::Postgres(pool) => Arc::new(PgNotifications { pool: pool.clone() }),
+        Storage::Memory { .. } => Arc::new(MemNotifications::default()),
+    }
+}

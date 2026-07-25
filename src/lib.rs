@@ -5,6 +5,7 @@
 //! продукте (`api::handlers::notifications`) — она кросс-каттинг (email/адресаты,
 //! завязана на auth/настройки/email), а плагин отвечает за чтение/маршруты/тумблер.
 pub mod openapi;
+pub mod pg;
 pub mod record;
 pub mod store;
 
@@ -84,6 +85,7 @@ pub async fn clear_notifications(
 /// Плагин уведомлений.
 pub struct NotificationsPlugin;
 
+#[async_trait::async_trait]
 impl Plugin for NotificationsPlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
@@ -96,8 +98,26 @@ impl Plugin for NotificationsPlugin {
         }
     }
 
+    /// Своя таблица уведомлений — своя реализация порта.
+    async fn provide_ports(
+        &self,
+        storage: &airegistry_kernel::storage::Storage,
+        platform: &mut airegistry_kernel::platform::Platform,
+    ) -> anyhow::Result<()> {
+        platform
+            .provide::<dyn store::NotificationRepo>(store::NOTIFICATION_REPO, pg::store(storage));
+        Ok(())
+    }
+
     fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
         Some(<openapi::PluginApi as utoipa::OpenApi>::openapi())
+    }
+
+    fn wire(&self, _platform: &AppState) {
+        // Превращение события в персональные уведомления — дело этого плагина.
+        airegistry_kernel::events::set_notifier(Box::new(|ev, actor| {
+            Box::pin(crate::record::record(ev, actor))
+        }));
     }
 
     fn routes(&self) -> axum::Router<AppState> {
