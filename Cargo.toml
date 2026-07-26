@@ -1,6 +1,8 @@
 [package]
 name = "airegistry-plugin-notifications"
-version = "0.1.30"
+version = "0.1.0"
+# Версионируется независимо от продукта: совместимость с ядром и другими
+# плагинами объявлена в паспорте (`PluginManifest`) и проверяется на старте.
 edition = "2024"
 
 # Плагин «Уведомления» — первый физический плагин-крейт платформы. Зависит только
@@ -8,7 +10,7 @@ edition = "2024"
 # Plugin. Материализация уведомлений по событиям (record: email/адресаты) остаётся
 # в продукте (api::handlers::notifications) — она завязана на auth/настройки/email.
 [dependencies]
-airegistry-kernel = { path = "../../kernel" }
+airegistry-kernel = { path = "../../kernel", version = "0.1" }
 axum = "0.8"
 utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
 serde = { version = "1", features = ["derive"] }
@@ -17,7 +19,7 @@ chrono = { version = "0.4", features = ["serde", "clock"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing = "0.1"
 tokio = { version = "1", features = ["rt", "macros"] }
-airegistry-plugin-settings = { path = "../settings" }
+airegistry-plugin-settings = { path = "../settings", version = "0.1" }
 # Своя таблица уведомлений — плагин привозит её сам.
 anyhow = "1"
 diesel-async = { version = "0.9", features = ["postgres", "deadpool"] }
