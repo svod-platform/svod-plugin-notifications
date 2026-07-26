@@ -119,8 +119,11 @@ impl Plugin for NotificationsPlugin {
         // Превращение события в персональные уведомления — дело этого плагина.
         // Состояние захватываем здесь: так плагин не обращается к глобальной
         // статике процесса и работает со СВОИМ реестром служб.
+        let Some(bus) = platform.get::<airegistry_kernel::events::EventBus>() else {
+            return;
+        };
         let state = platform.clone();
-        airegistry_kernel::events::set_notifier(Box::new(move |ev, actor| {
+        bus.set_notifier(Box::new(move |ev, actor| {
             let state = state.clone();
             Box::pin(async move { crate::record::record(&state, ev, actor).await })
         }));

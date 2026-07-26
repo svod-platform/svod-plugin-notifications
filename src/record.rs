@@ -13,10 +13,14 @@ use airegistry_kernel::events::Event;
 
 /// Раскрытие адресатов события в логины получателей: роли → пользователи
 /// (через справочник учёток) ∪ прямые логины, минус сам инициатор.
-async fn resolve_recipients(ev: &Event, actor_sub: &str) -> Vec<String> {
+async fn resolve_recipients(
+    state: &airegistry_kernel::AppState,
+    ev: &Event,
+    actor_sub: &str,
+) -> Vec<String> {
     let mut set: BTreeSet<String> = BTreeSet::new();
     if !ev.audience_roles.is_empty() {
-        for u in airegistry_kernel::directory::entries().await {
+        for u in airegistry_kernel::directory::entries_of(state).await {
             if ev.audience_roles.contains(&u.role) {
                 set.insert(u.username);
             }
@@ -35,7 +39,7 @@ async fn resolve_recipients(ev: &Event, actor_sub: &str) -> Vec<String> {
 /// статику процесса, и второе приложение в том же процессе получило бы чужие
 /// порты. Теперь ссылку захватывает регистрация в `Plugin::wire`.
 pub async fn record(state: &airegistry_kernel::AppState, ev: &Event, actor_sub: &str) {
-    let recipients = resolve_recipients(ev, actor_sub).await;
+    let recipients = resolve_recipients(state, ev, actor_sub).await;
     if recipients.is_empty() {
         return;
     }
@@ -69,7 +73,7 @@ pub async fn record(state: &airegistry_kernel::AppState, ev: &Event, actor_sub: 
         for recipient in &recipients {
             // Адрес — из справочника людей платформы: он и объединяет источники
             // (встроенные учётки, локальные пользователи, директория MDM).
-            let Some(addr) = airegistry_kernel::directory::email_of(recipient).await else {
+            let Some(addr) = airegistry_kernel::directory::email_of(state, recipient).await else {
                 continue;
             };
             let s = settings.clone();
