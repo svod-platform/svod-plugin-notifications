@@ -44,7 +44,7 @@ pub async fn list_notifications(
     State(cx): State<NotificationsCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<Notification>>> {
-    if user.role.is_guest() {
+    if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
     Ok(Json(cx.repo.list_notifications(&user.sub).await?))
@@ -59,7 +59,7 @@ pub async fn read_notifications(
     State(cx): State<NotificationsCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<StatusCode> {
-    if user.role.is_guest() {
+    if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
     cx.repo.mark_notifications_read(&user.sub).await?;
@@ -75,7 +75,7 @@ pub async fn clear_notifications(
     State(cx): State<NotificationsCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<StatusCode> {
-    if user.role.is_guest() {
+    if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
     cx.repo.clear_notifications(&user.sub).await?;
@@ -113,10 +113,14 @@ impl Plugin for NotificationsPlugin {
         Some(<openapi::PluginApi as utoipa::OpenApi>::openapi())
     }
 
-    fn wire(&self, _platform: &AppState) {
+    fn wire(&self, platform: &AppState) {
         // Превращение события в персональные уведомления — дело этого плагина.
-        airegistry_kernel::events::set_notifier(Box::new(|ev, actor| {
-            Box::pin(crate::record::record(ev, actor))
+        // Состояние захватываем здесь: так плагин не обращается к глобальной
+        // статике процесса и работает со СВОИМ реестром служб.
+        let state = platform.clone();
+        airegistry_kernel::events::set_notifier(Box::new(move |ev, actor| {
+            let state = state.clone();
+            Box::pin(async move { crate::record::record(&state, ev, actor).await })
         }));
     }
 

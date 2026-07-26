@@ -30,12 +30,11 @@ async fn resolve_recipients(ev: &Event, actor_sub: &str) -> Vec<String> {
 /// Сохранить уведомления по адресатам события (best-effort: ошибка логируется,
 /// но не валит уже выполненное действие). Для широковещательных событий —
 /// без адресатов — ничего не пишет.
-/// Материализация уведомлений. Порты берём из реестра служб платформы — он же
-/// хранится в статике хоста (регистрируется в `build_app`).
-pub async fn record(ev: &Event, actor_sub: &str) {
-    let Some(state) = airegistry_kernel::platform::current() else {
-        return;
-    };
+/// Состояние приходит ПАРАМЕТРОМ: раньше оно доставалось из глобального
+/// `platform::current()` — плагин ходил в реестр служб мимо реестра, через
+/// статику процесса, и второе приложение в том же процессе получило бы чужие
+/// порты. Теперь ссылку захватывает регистрация в `Plugin::wire`.
+pub async fn record(state: &airegistry_kernel::AppState, ev: &Event, actor_sub: &str) {
     let recipients = resolve_recipients(ev, actor_sub).await;
     if recipients.is_empty() {
         return;
@@ -62,7 +61,7 @@ pub async fn record(ev: &Event, actor_sub: &str) {
 
     // Email-канал (БД + env-переопределения). Отправка асинхронная — не блокирует
     // ответ на действие; ошибки доставки логируются.
-    let settings = airegistry_plugin_settings::effective_settings(&state)
+    let settings = airegistry_plugin_settings::effective_settings(state)
         .await
         .unwrap_or_default();
     if settings.email_configured() {
