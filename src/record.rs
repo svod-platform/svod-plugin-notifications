@@ -91,3 +91,81 @@ pub async fn record(state: &airegistry_kernel::AppState, ev: &Event, actor_sub: 
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use airegistry_kernel::directory::{Directory, DirectoryEntry};
+
+    /// Справочник людей установки — за швом платформы; здесь подставляем свой.
+    struct FakeDirectory(Vec<DirectoryEntry>);
+
+    #[async_trait::async_trait]
+    impl Directory for FakeDirectory {
+        async fn entries(&self) -> Vec<DirectoryEntry> {
+            self.0.clone()
+        }
+    }
+
+    fn person(username: &str, role: &str) -> DirectoryEntry {
+        DirectoryEntry {
+            username: username.into(),
+            name: username.into(),
+            email: Some(format!("{username}@hse.ru")),
+            role: role.into(),
+        }
+    }
+
+    fn app(people: Vec<DirectoryEntry>) -> airegistry_kernel::AppState {
+        let mut p = airegistry_kernel::platform::Platform::new();
+        p.provide::<dyn Directory>(std::sync::Arc::new(FakeDirectory(people)));
+        std::sync::Arc::new(p)
+    }
+
+    fn event(roles: &[&str], users: &[&str]) -> Event {
+        let mut ev = Event::admin("test", "code".into(), "actor".into(), "2026-07-26".into());
+        ev.audience_roles = roles.iter().map(|s| s.to_string()).collect();
+        ev.audience_users = users.iter().map(|s| s.to_string()).collect();
+        ev
+    }
+
+    #[tokio::test]
+    async fn roles_expand_to_people_and_actor_is_excluded() {
+        let state = app(vec![
+            person("admin1", "admin"),
+            person("admin2", "admin"),
+            person("reader", "reader"),
+        ]);
+
+        // Роль раскрывается в людей: адресатов ищем в справочнике установки.
+        let to = resolve_recipients(&state, &event(&["admin"], &[]), "").await;
+        assert_eq!(to, vec!["admin1".to_string(), "admin2".to_string()]);
+
+        // Инициатор себе уведомление не получает — иначе каждый видит эхо своих
+        // же действий.
+        let to = resolve_recipients(&state, &event(&["admin"], &[]), "admin1").await;
+        assert_eq!(to, vec!["admin2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn direct_addressees_join_roles_without_duplicates() {
+        let state = app(vec![person("admin1", "admin"), person("author", "author")]);
+        let to = resolve_recipients(&state, &event(&["admin"], &["author", "admin1"]), "").await;
+        assert_eq!(
+            to,
+            vec!["admin1".to_string(), "author".to_string()],
+            "объединение ролей и прямых адресатов без повторов"
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_event_has_no_personal_addressees() {
+        let state = app(vec![person("admin1", "admin")]);
+        assert!(
+            resolve_recipients(&state, &event(&[], &[]), "")
+                .await
+                .is_empty(),
+            "широковещательное событие не порождает персональных уведомлений"
+        );
+    }
+}

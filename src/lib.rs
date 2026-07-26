@@ -99,6 +99,7 @@ impl Plugin for NotificationsPlugin {
             default_enabled: true,
             requires: &[<dyn store::NotificationRepo as Port>::NAME],
             provides: &[],
+            features: &[],
         }
     }
 
