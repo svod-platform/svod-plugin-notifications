@@ -79,8 +79,12 @@ pub async fn record(state: &airegistry_kernel::AppState, ev: &Event, actor_sub: 
             let s = settings.clone();
             let body = ev.message.clone();
             let subj = subject.clone();
+            // Канал почты — порт приложения; ссылку на реестр служб уносим в
+            // фоновую задачу вместе с письмом.
+            let app = state.clone();
             tokio::spawn(async move {
-                if let Err(e) = airegistry_kernel::email::send(&s, &addr, &subj, &body).await {
+                if let Err(e) = airegistry_kernel::mailer::send(&app, &s, &addr, &subj, &body).await
+                {
                     tracing::warn!("email not sent ({addr}): {e}");
                 }
             });
