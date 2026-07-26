@@ -19,7 +19,6 @@ chrono = { version = "0.4", features = ["serde", "clock"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing = "0.1"
 tokio = { version = "1", features = ["rt", "macros"] }
-airegistry-plugin-settings = { path = "../settings", version = "0.1" }
 # Своя таблица уведомлений — плагин привозит её сам.
 anyhow = "1"
 diesel-async = { version = "0.9", features = ["postgres", "deadpool"] }

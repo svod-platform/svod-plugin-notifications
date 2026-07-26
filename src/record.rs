@@ -65,9 +65,9 @@ pub async fn record(state: &airegistry_kernel::AppState, ev: &Event, actor_sub: 
 
     // Email-канал (БД + env-переопределения). Отправка асинхронная — не блокирует
     // ответ на действие; ошибки доставки логируются.
-    let settings = airegistry_plugin_settings::effective_settings(state)
-        .await
-        .unwrap_or_default();
+    // Настройки берём из снимка в реестре: почте не нужно знать, кто и как их
+    // собирает, — только что они есть.
+    let settings = airegistry_kernel::settings_snapshot::current(state);
     if settings.email_configured() {
         let subject = format!("{}: уведомление", settings.org_name);
         for recipient in &recipients {
