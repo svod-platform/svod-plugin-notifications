@@ -94,7 +94,13 @@ impl NotificationRepo for PgNotifications {
         let rows: Vec<NotifRow> = notifications::table
             .filter(notifications::recipient.eq(recipient))
             .select(NotifRow::as_select())
-            .order(notifications::created_at.desc())
+            // Свежие сначала — по времени события, а не по времени вставки:
+            // пачка уведомлений пишется одним запросом и получает ОДИН
+            // `created_at`, из-за чего порядок внутри пачки был произволен.
+            .order((
+                notifications::occurred_at.desc(),
+                notifications::created_at.desc(),
+            ))
             .limit(50)
             .load(&mut *conn)
             .await
@@ -136,12 +142,16 @@ impl NotificationRepo for MemNotifications {
     }
     async fn list_notifications(&self, recipient: &str) -> ApiResult<Vec<Notification>> {
         let g = self.rows.read().unwrap();
-        // Свежие сначала: добавляются в конец, поэтому обходим в обратном порядке.
-        Ok(g.iter()
+        // Свежие сначала — по времени события. Добавленные позже идут раньше при
+        // равном времени (обход с конца + устойчивая сортировка), как и в базе.
+        let mut v: Vec<Notification> = g
+            .iter()
             .rev()
             .filter(|n| n.recipient == recipient)
             .cloned()
-            .collect())
+            .collect();
+        v.sort_by(|a, b| b.occurred_at.cmp(&a.occurred_at));
+        Ok(v)
     }
     async fn mark_notifications_read(&self, recipient: &str) -> ApiResult<()> {
         for n in self.rows.write().unwrap().iter_mut() {
