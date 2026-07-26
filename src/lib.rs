@@ -9,13 +9,14 @@ pub mod pg;
 pub mod record;
 pub mod store;
 
+use airegistry_kernel::platform::Port;
 use axum::{Json, extract::State, http::StatusCode, routing::get};
 
 use airegistry_kernel::AppState;
 use axum::extract::FromRef;
 use std::sync::Arc;
 
-use crate::store::{NOTIFICATION_REPO, Notification, NotificationRepo};
+use crate::store::{Notification, NotificationRepo};
 
 /// Контекст плагина: только СВОЙ порт, а не «всё хранилище».
 /// Собирается один раз из реестра служб; хендлеры получают его через `FromRef`.
@@ -95,7 +96,7 @@ impl Plugin for NotificationsPlugin {
             name: "Уведомления",
             deps: &[],
             default_enabled: true,
-            requires: &[NOTIFICATION_REPO],
+            requires: &[<dyn store::NotificationRepo as Port>::NAME],
             provides: &[],
         }
     }
@@ -106,8 +107,7 @@ impl Plugin for NotificationsPlugin {
         storage: &airegistry_kernel::storage::Storage,
         platform: &mut airegistry_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
-        platform
-            .provide::<dyn store::NotificationRepo>(store::NOTIFICATION_REPO, pg::store(storage));
+        platform.provide::<dyn store::NotificationRepo>(pg::store(storage));
         Ok(())
     }
 

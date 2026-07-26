@@ -11,10 +11,6 @@ use uuid::Uuid;
 
 use airegistry_kernel::error::ApiResult;
 
-/// Имя порта — единственный источник строки для манифеста плагина и реестра
-/// служб (внутри трейта нельзя: ассоциированная константа ломает dyn-совместимость).
-pub const NOTIFICATION_REPO: &str = "NotificationRepo";
-
 /// Уведомление пользователя (история in-app колокольчика).
 /// Материализуется по адресатам события жизненного цикла — одна строка на получателя.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -43,3 +39,5 @@ pub trait NotificationRepo: Send + Sync {
     /// Удалить все уведомления получателя.
     async fn clear_notifications(&self, recipient: &str) -> ApiResult<()>;
 }
+
+airegistry_kernel::port!(dyn NotificationRepo, "NotificationRepo");
