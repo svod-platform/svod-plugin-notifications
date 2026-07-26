@@ -6,6 +6,11 @@ use utoipa::OpenApi;
 
 #[derive(OpenApi)]
 #[openapi(
+    // Раздел спеки описывает тот, чьи это маршруты: хост не должен знать
+    // названия чужих разделов.
+    tags(
+        (name = "notifications", description = "Уведомления пользователя"),
+    ),
     paths(
         crate::list_notifications,
         crate::read_notifications,
