@@ -7,6 +7,7 @@
 pub mod openapi;
 pub mod pg;
 pub mod record;
+mod schema_sql;
 pub mod store;
 
 use airegistry_kernel::platform::Port;
@@ -127,6 +128,11 @@ impl Plugin for NotificationsPlugin {
             let state = state.clone();
             Box::pin(async move { crate::record::record(&state, ev, actor).await })
         }));
+    }
+
+    /// Свои таблицы плагин привозит с собой.
+    fn migrations(&self) -> &'static [airegistry_kernel::migrations::Migration] {
+        schema_sql::MIGRATIONS
     }
 
     fn routes(&self) -> axum::Router<AppState> {

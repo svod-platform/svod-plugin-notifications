@@ -1,0 +1,30 @@
+//! Таблицы плагина: он привозит их с собой.
+//!
+//! Раньше DDL лежал в общем каталоге миграций продукта — плагин был
+//! несамодостаточен, и новый проект на платформе вынужден был копировать чужие
+//! миграции целиком, вместе с таблицами, которые ему не нужны.
+//!
+//! **Существующие установки не трогаются.** Первая миграция помечена
+//! отметкой-признаком: если таблица уже есть (её создали общие миграции), она
+//! отмечается как применённая и НЕ выполняется. В новом проекте, где таблиц
+//! нет, плагин создаёт их сам — ради этого перенос и делается.
+use airegistry_kernel::migrations::Migration;
+
+/// Уведомления пользователей.
+pub const MIGRATIONS: &[Migration] = &[Migration::baseline(
+    "2026-07-26-000000_notifications_tables",
+    "notifications",
+    "CREATE TABLE notifications (
+    id uuid NOT NULL,
+    recipient text NOT NULL,
+    code text NOT NULL,
+    object_id uuid NOT NULL,
+    message text NOT NULL,
+    occurred_at text NOT NULL,
+    read boolean DEFAULT false NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+ALTER TABLE ONLY notifications
+    ADD CONSTRAINT notifications_pkey PRIMARY KEY (id);
+CREATE INDEX idx_notifications_recipient ON notifications USING btree (recipient, created_at DESC);",
+)];
