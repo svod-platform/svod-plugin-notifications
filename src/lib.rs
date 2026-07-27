@@ -10,12 +10,12 @@ pub mod record;
 mod schema_sql;
 pub mod store;
 
-use airegistry_kernel::platform::Port;
 use axum::{Json, extract::State, http::StatusCode, routing::get};
+use svod_kernel::platform::Port;
 
-use airegistry_kernel::AppState;
 use axum::extract::FromRef;
 use std::sync::Arc;
+use svod_kernel::AppState;
 
 use crate::store::{Notification, NotificationRepo};
 
@@ -33,9 +33,9 @@ impl FromRef<AppState> for NotificationsCtx {
         }
     }
 }
-use airegistry_kernel::error::{ApiResult, AppError};
-use airegistry_kernel::plugin::{NavContribution, Plugin, PluginManifest};
-use airegistry_kernel::session::CurrentUser;
+use svod_kernel::error::{ApiResult, AppError};
+use svod_kernel::plugin::{NavContribution, Plugin, PluginManifest};
+use svod_kernel::session::CurrentUser;
 
 #[utoipa::path(
     get, path = "/api/v1/notifications", tag = "notifications",
@@ -106,8 +106,8 @@ impl Plugin for NotificationsPlugin {
     /// Своя таблица уведомлений — своя реализация порта.
     async fn provide_ports(
         &self,
-        storage: &airegistry_kernel::storage::Storage,
-        platform: &mut airegistry_kernel::platform::Platform,
+        storage: &svod_kernel::storage::Storage,
+        platform: &mut svod_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
         platform.provide::<dyn store::NotificationRepo>(pg::store(storage));
         Ok(())
@@ -121,7 +121,7 @@ impl Plugin for NotificationsPlugin {
         // Превращение события в персональные уведомления — дело этого плагина.
         // Состояние захватываем здесь: так плагин не обращается к глобальной
         // статике процесса и работает со СВОИМ реестром служб.
-        let Some(bus) = platform.get::<dyn airegistry_kernel::events::EventBus>() else {
+        let Some(bus) = platform.get::<dyn svod_kernel::events::EventBus>() else {
             return;
         };
         let state = platform.clone();
@@ -132,7 +132,7 @@ impl Plugin for NotificationsPlugin {
     }
 
     /// Свои таблицы плагин привозит с собой.
-    fn migrations(&self) -> &'static [airegistry_kernel::migrations::Migration] {
+    fn migrations(&self) -> &'static [svod_kernel::migrations::Migration] {
         schema_sql::MIGRATIONS
     }
 

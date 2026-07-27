@@ -10,8 +10,8 @@ use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use uuid::Uuid;
 
-use airegistry_kernel::error::ApiResult;
-use airegistry_kernel::storage::{PgPool, Storage, internal};
+use svod_kernel::error::ApiResult;
+use svod_kernel::storage::{PgPool, Storage, internal};
 
 use crate::store::{Notification, NotificationRepo};
 

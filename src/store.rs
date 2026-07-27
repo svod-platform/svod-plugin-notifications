@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use airegistry_kernel::error::ApiResult;
+use svod_kernel::error::ApiResult;
 
 /// Уведомление пользователя (история in-app колокольчика).
 /// Материализуется по адресатам события жизненного цикла — одна строка на получателя.
@@ -40,4 +40,4 @@ pub trait NotificationRepo: Send + Sync {
     async fn clear_notifications(&self, recipient: &str) -> ApiResult<()>;
 }
 
-airegistry_kernel::port!(dyn NotificationRepo, "NotificationRepo");
+svod_kernel::port!(dyn NotificationRepo, "NotificationRepo");

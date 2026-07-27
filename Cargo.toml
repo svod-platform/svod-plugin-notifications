@@ -1,5 +1,5 @@
 [package]
-name = "airegistry-plugin-notifications"
+name = "svod-plugin-notifications"
 version = "0.1.0"
 # Версионируется независимо от продукта: совместимость с ядром и другими
 # плагинами объявлена в паспорте (`PluginManifest`) и проверяется на старте.
@@ -10,7 +10,7 @@ edition = "2024"
 # Plugin. Материализация уведомлений по событиям (record: email/адресаты) остаётся
 # в продукте (api::handlers::notifications) — она завязана на auth/настройки/email.
 [dependencies]
-airegistry-kernel = { path = "../../kernel", version = "0.1" }
+svod-kernel = { path = "../../kernel", version = "0.1" }
 axum = "0.8"
 utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
 serde = { version = "1", features = ["derive"] }

@@ -1,7 +1,7 @@
 //! Материализация уведомлений по событиям жизненного цикла (`record`).
 //!
 //! HTTP-маршруты чтения (`/notifications*`) вынесены в плагин-крейт
-//! `airegistry-plugin-notifications`. Здесь остаётся кросс-каттинг-часть: раскрытие
+//! `svod-plugin-notifications`. Здесь остаётся кросс-каттинг-часть: раскрытие
 //! адресатов события и рассылка (in-app + email) — она завязана на справочник
 //! аккаунтов (`api::auth`), настройки и email, поэтому живёт в продукте.
 use std::collections::BTreeSet;
@@ -9,18 +9,18 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 use crate::store::Notification;
-use airegistry_kernel::events::Event;
+use svod_kernel::events::Event;
 
 /// Раскрытие адресатов события в логины получателей: роли → пользователи
 /// (через справочник учёток) ∪ прямые логины, минус сам инициатор.
 async fn resolve_recipients(
-    state: &airegistry_kernel::AppState,
+    state: &svod_kernel::AppState,
     ev: &Event,
     actor_sub: &str,
 ) -> Vec<String> {
     let mut set: BTreeSet<String> = BTreeSet::new();
     if !ev.audience_roles.is_empty() {
-        for u in airegistry_kernel::directory::entries_of(state).await {
+        for u in svod_kernel::directory::entries_of(state).await {
             if ev.audience_roles.contains(&u.role) {
                 set.insert(u.username);
             }
@@ -38,7 +38,7 @@ async fn resolve_recipients(
 /// `platform::current()` — плагин ходил в реестр служб мимо реестра, через
 /// статику процесса, и второе приложение в том же процессе получило бы чужие
 /// порты. Теперь ссылку захватывает регистрация в `Plugin::wire`.
-pub async fn record(state: &airegistry_kernel::AppState, ev: &Event, actor_sub: &str) {
+pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) {
     let recipients = resolve_recipients(state, ev, actor_sub).await;
     if recipients.is_empty() {
         return;
@@ -67,13 +67,13 @@ pub async fn record(state: &airegistry_kernel::AppState, ev: &Event, actor_sub: 
     // ответ на действие; ошибки доставки логируются.
     // Настройки берём из снимка в реестре: почте не нужно знать, кто и как их
     // собирает, — только что они есть.
-    let settings = airegistry_kernel::settings_snapshot::current(state);
+    let settings = svod_kernel::settings_snapshot::current(state);
     if settings.email_configured() {
         let subject = format!("{}: уведомление", settings.org_name);
         for recipient in &recipients {
             // Адрес — из справочника людей платформы: он и объединяет источники
             // (встроенные учётки, локальные пользователи, директория MDM).
-            let Some(addr) = airegistry_kernel::directory::email_of(state, recipient).await else {
+            let Some(addr) = svod_kernel::directory::email_of(state, recipient).await else {
                 continue;
             };
             let s = settings.clone();
@@ -83,8 +83,7 @@ pub async fn record(state: &airegistry_kernel::AppState, ev: &Event, actor_sub: 
             // фоновую задачу вместе с письмом.
             let app = state.clone();
             tokio::spawn(async move {
-                if let Err(e) = airegistry_kernel::mailer::send(&app, &s, &addr, &subj, &body).await
-                {
+                if let Err(e) = svod_kernel::mailer::send(&app, &s, &addr, &subj, &body).await {
                     tracing::warn!("email not sent ({addr}): {e}");
                 }
             });
@@ -95,7 +94,7 @@ pub async fn record(state: &airegistry_kernel::AppState, ev: &Event, actor_sub: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use airegistry_kernel::directory::{Directory, DirectoryEntry};
+    use svod_kernel::directory::{Directory, DirectoryEntry};
 
     /// Справочник людей установки — за швом платформы; здесь подставляем свой.
     struct FakeDirectory(Vec<DirectoryEntry>);
@@ -116,8 +115,8 @@ mod tests {
         }
     }
 
-    fn app(people: Vec<DirectoryEntry>) -> airegistry_kernel::AppState {
-        let mut p = airegistry_kernel::platform::Platform::new();
+    fn app(people: Vec<DirectoryEntry>) -> svod_kernel::AppState {
+        let mut p = svod_kernel::platform::Platform::new();
         p.provide::<dyn Directory>(std::sync::Arc::new(FakeDirectory(people)));
         std::sync::Arc::new(p)
     }
