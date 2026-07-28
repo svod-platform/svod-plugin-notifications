@@ -10,7 +10,7 @@ edition = "2024"
 # Plugin. Материализация уведомлений по событиям (record: email/адресаты) остаётся
 # в продукте (api::handlers::notifications) — она завязана на auth/настройки/email.
 [dependencies]
-svod-kernel = { path = "../../kernel", version = "0.1" }
+svod-kernel = { git = "https://github.com/hse-smartmlops/svod-kernel", branch = "main", version = "0.1" }
 axum = "0.8"
 utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
 serde = { version = "1", features = ["derive"] }
