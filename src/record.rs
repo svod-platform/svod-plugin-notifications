@@ -108,6 +108,7 @@ mod tests {
 
     fn person(username: &str, role: &str) -> DirectoryEntry {
         DirectoryEntry {
+            uid: username.into(),
             username: username.into(),
             name: username.into(),
             email: Some(format!("{username}@hse.ru")),
