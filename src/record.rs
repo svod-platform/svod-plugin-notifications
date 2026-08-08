@@ -113,6 +113,7 @@ mod tests {
             name: username.into(),
             email: Some(format!("{username}@hse.ru")),
             role: role.into(),
+            avatar_url: None,
         }
     }
 

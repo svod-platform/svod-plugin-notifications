@@ -69,6 +69,24 @@ pub async fn read_notifications(
 }
 
 #[utoipa::path(
+    post, path = "/api/v1/notifications/{id}/read", tag = "notifications",
+    description = "Отметить одно уведомление прочитанным.",
+    params(("id" = uuid::Uuid, Path,)),
+    responses((status = 204), (status = 401))
+)]
+pub async fn read_notification(
+    State(cx): State<NotificationsCtx>,
+    CurrentUser(user): CurrentUser,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<StatusCode> {
+    if user.is_guest() {
+        return Err(AppError::Unauthorized);
+    }
+    cx.repo.mark_notification_read(id, &user.sub).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
     delete, path = "/api/v1/notifications", tag = "notifications",
     description = "Очистить уведомления.",
     responses((status = 204), (status = 401))
@@ -145,6 +163,10 @@ impl Plugin for NotificationsPlugin {
             .route(
                 "/notifications/read",
                 axum::routing::post(read_notifications),
+            )
+            .route(
+                "/notifications/{id}/read",
+                axum::routing::post(read_notification),
             )
     }
 

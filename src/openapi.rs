@@ -14,6 +14,7 @@ use utoipa::OpenApi;
     paths(
         crate::list_notifications,
         crate::read_notifications,
+        crate::read_notification,
         crate::clear_notifications,
     ),
     components(schemas(crate::store::Notification,))

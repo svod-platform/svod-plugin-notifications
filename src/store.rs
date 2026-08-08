@@ -36,6 +36,9 @@ pub trait NotificationRepo: Send + Sync {
     async fn list_notifications(&self, recipient: &str) -> ApiResult<Vec<Notification>>;
     /// Пометить все уведомления получателя прочитанными.
     async fn mark_notifications_read(&self, recipient: &str) -> ApiResult<()>;
+    /// Пометить одно уведомление прочитанным. `recipient` — гейт владения:
+    /// пометить можно только своё. No-op, если запись не найдена/чужая.
+    async fn mark_notification_read(&self, id: Uuid, recipient: &str) -> ApiResult<()>;
     /// Удалить все уведомления получателя.
     async fn clear_notifications(&self, recipient: &str) -> ApiResult<()>;
 }

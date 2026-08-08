@@ -118,6 +118,21 @@ impl NotificationRepo for PgNotifications {
         Ok(())
     }
 
+    async fn mark_notification_read(&self, id: Uuid, recipient: &str) -> ApiResult<()> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        // Гейт владения — в WHERE: чужую строку не тронем (0 rows affected).
+        diesel::update(
+            notifications::table
+                .filter(notifications::id.eq(id))
+                .filter(notifications::recipient.eq(recipient)),
+        )
+        .set(notifications::read.eq(true))
+        .execute(&mut *conn)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+
     async fn clear_notifications(&self, recipient: &str) -> ApiResult<()> {
         let mut conn = self.pool.get().await.map_err(internal)?;
         diesel::delete(notifications::table.filter(notifications::recipient.eq(recipient)))
@@ -156,6 +171,14 @@ impl NotificationRepo for MemNotifications {
     async fn mark_notifications_read(&self, recipient: &str) -> ApiResult<()> {
         for n in self.rows.write().unwrap().iter_mut() {
             if n.recipient == recipient {
+                n.read = true;
+            }
+        }
+        Ok(())
+    }
+    async fn mark_notification_read(&self, id: Uuid, recipient: &str) -> ApiResult<()> {
+        for n in self.rows.write().unwrap().iter_mut() {
+            if n.id == id && n.recipient == recipient {
                 n.read = true;
             }
         }
