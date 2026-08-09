@@ -105,6 +105,21 @@ pub async fn clear_notifications(
 /// Плагин уведомлений.
 pub struct NotificationsPlugin;
 
+/// Закрываем шов ядра «перенос авторства»: когда логин человека меняется
+/// (переименование в админке или примирение по почте при первом входе через
+/// ЕЛК), его уже накопленные уведомления должны поехать за ним.
+///
+/// Уведомления адресуются ЛОГИНОМ, а не стабильным uid, — поэтому смена логина
+/// без переноса тихо прятала их из колокольчика владельца.
+struct NotificationAuthorship(std::sync::Arc<dyn store::NotificationRepo>);
+
+#[async_trait::async_trait]
+impl svod_kernel::authorship::Authorship for NotificationAuthorship {
+    async fn reassign(&self, from: String, to: String) -> u64 {
+        self.0.reassign_recipient(&from, &to).await.unwrap_or(0)
+    }
+}
+
 #[async_trait::async_trait]
 impl Plugin for NotificationsPlugin {
     fn manifest(&self) -> PluginManifest {
@@ -127,7 +142,12 @@ impl Plugin for NotificationsPlugin {
         storage: &svod_kernel::storage::Storage,
         platform: &mut svod_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
-        platform.provide::<dyn store::NotificationRepo>(pg::store(storage));
+        let repo = pg::store(storage);
+        platform.provide::<dyn store::NotificationRepo>(repo.clone());
+        // Переезд уведомлений при смене логина — часть владения этими данными.
+        platform.provide::<dyn svod_kernel::authorship::Authorship>(std::sync::Arc::new(
+            NotificationAuthorship(repo),
+        ));
         Ok(())
     }
 

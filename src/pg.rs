@@ -141,6 +141,16 @@ impl NotificationRepo for PgNotifications {
             .map_err(internal)?;
         Ok(())
     }
+
+    async fn reassign_recipient(&self, from: &str, to: &str) -> ApiResult<u64> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let n = diesel::update(notifications::table.filter(notifications::recipient.eq(from)))
+            .set(notifications::recipient.eq(to))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(n as u64)
+    }
 }
 
 /// Уведомления в памяти (демо и тесты).
@@ -190,6 +200,17 @@ impl NotificationRepo for MemNotifications {
             .unwrap()
             .retain(|n| n.recipient != recipient);
         Ok(())
+    }
+
+    async fn reassign_recipient(&self, from: &str, to: &str) -> ApiResult<u64> {
+        let mut n = 0;
+        for row in self.rows.write().unwrap().iter_mut() {
+            if row.recipient == from {
+                row.recipient = to.to_string();
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 }
 

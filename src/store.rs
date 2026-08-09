@@ -41,6 +41,11 @@ pub trait NotificationRepo: Send + Sync {
     async fn mark_notification_read(&self, id: Uuid, recipient: &str) -> ApiResult<()>;
     /// Удалить все уведомления получателя.
     async fn clear_notifications(&self, recipient: &str) -> ApiResult<()>;
+    /// Переписать получателя: логин человека сменился (переименование в админке
+    /// или примирение при первом входе через ЕЛК), и уже накопленные уведомления
+    /// должны поехать за ним — иначе они молча пропадают из его колокольчика.
+    /// Возвращает число перенесённых записей.
+    async fn reassign_recipient(&self, from: &str, to: &str) -> ApiResult<u64>;
 }
 
 svod_kernel::port!(dyn NotificationRepo, "NotificationRepo");
