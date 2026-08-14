@@ -63,6 +63,21 @@ pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) 
         tracing::warn!("failed to store notifications: {e}");
     }
 
+    // Живой канал: то же уведомление уходит в шину АДРЕСНО, чтобы подписчик
+    // узнал «позвали тебя», а не «что-то изменилось». Без этого слушателю
+    // приходилось на каждое изменение в системе перечитывать свой список —
+    // опрос, только замаскированный под push.
+    let mut live = Event::broadcast(
+        "notification",
+        ev.object_id,
+        ev.code.clone(),
+        ev.message.clone(),
+        actor_sub.to_string(),
+        ev.occurred_at.clone(),
+    );
+    live.audience_users = recipients.clone();
+    svod_kernel::events::publish(state, live);
+
     // Email-канал (БД + env-переопределения). Отправка асинхронная — не блокирует
     // ответ на действие; ошибки доставки логируются.
     // Настройки берём из снимка в реестре: почте не нужно знать, кто и как их
