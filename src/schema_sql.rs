@@ -11,7 +11,8 @@
 use svod_kernel::migrations::Migration;
 
 /// Уведомления пользователей.
-pub const MIGRATIONS: &[Migration] = &[Migration::baseline(
+pub const MIGRATIONS: &[Migration] = &[
+    Migration::baseline(
     "2026-07-26-000000_notifications_tables",
     "notifications",
     "CREATE TABLE notifications (
@@ -27,4 +28,11 @@ pub const MIGRATIONS: &[Migration] = &[Migration::baseline(
 ALTER TABLE ONLY notifications
     ADD CONSTRAINT notifications_pkey PRIMARY KEY (id);
 CREATE INDEX idx_notifications_recipient ON notifications USING btree (recipient, created_at DESC);",
-)];
+    ),
+    // Якорь: что именно произошло внутри объекта. Пусто у всех прежних записей —
+    // они и раньше вели в контейнер, хуже не станет.
+    Migration::new(
+        "2026-08-18-000000_notifications_anchor",
+        "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS anchor uuid;",
+    ),
+];

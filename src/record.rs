@@ -53,6 +53,7 @@ pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) 
             message: ev.message.clone(),
             occurred_at: ev.occurred_at.clone(),
             read: false,
+            anchor: ev.anchor,
         })
         .collect();
     if let Err(e) = state
@@ -76,6 +77,7 @@ pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) 
         ev.occurred_at.clone(),
     );
     live.audience_users = recipients.clone();
+    live.anchor = ev.anchor;
     svod_kernel::events::publish(state, live);
 
     // Email-канал (БД + env-переопределения). Отправка асинхронная — не блокирует

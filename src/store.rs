@@ -25,6 +25,10 @@ pub struct Notification {
     pub message: String,
     pub occurred_at: String,
     pub read: bool,
+    /// Место внутри объекта: сообщение форума, запись обсуждения. Пусто —
+    /// уведомление про объект целиком.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Uuid>,
 }
 
 /// Суб-порт: in-app уведомления (порт плагина `notifications`).

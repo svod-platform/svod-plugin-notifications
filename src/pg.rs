@@ -25,6 +25,7 @@ notifications (id) {
     occurred_at -> Text,
     read -> Bool,
     created_at -> Timestamptz,
+    anchor -> Nullable<Uuid>,
 }
 }
 
@@ -39,6 +40,7 @@ struct NotifRow {
     message: String,
     occurred_at: String,
     read: bool,
+    anchor: Option<Uuid>,
 }
 
 impl From<Notification> for NotifRow {
@@ -51,6 +53,7 @@ impl From<Notification> for NotifRow {
             message: n.message,
             occurred_at: n.occurred_at,
             read: n.read,
+            anchor: n.anchor,
         }
     }
 }
@@ -64,6 +67,7 @@ impl From<NotifRow> for Notification {
             message: r.message,
             occurred_at: r.occurred_at,
             read: r.read,
+            anchor: r.anchor,
         }
     }
 }
