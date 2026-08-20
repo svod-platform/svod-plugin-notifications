@@ -26,6 +26,11 @@
 //! ```text
 //! openssl ecparam -name prime256v1 -genkey -noout \
 //!   | openssl pkcs8 -topk8 -nocrypt -out vapid.pem
+//!
+//! # закрытый ключ ОДНОЙ строкой — так его удобно вставить в поле окружения
+//! base64 < vapid.pem | tr -d '\\n'
+//!
+//! # открытый ключ для браузера
 //! openssl ec -in vapid.pem -pubout -outform DER | tail -c 65 | base64 | tr '+/' '-_' | tr -d '=\n'
 //! ```
 //!
@@ -55,9 +60,34 @@ fn public_key() -> Option<String> {
 }
 
 fn private_key() -> Option<String> {
-    std::env::var("VAPID_PRIVATE_KEY")
+    let raw = std::env::var("VAPID_PRIVATE_KEY")
         .ok()
-        .filter(|v| !v.trim().is_empty())
+        .filter(|v| !v.trim().is_empty())?;
+    Some(normalize_pem(&raw))
+}
+
+/// Привести ключ к настоящему PEM, как бы его ни вставили.
+///
+/// Поля переменных окружения однострочные, а PEM — многострочный, и человек
+/// неизбежно оказывается перед выбором: ломать формат или мучиться с переносами.
+/// Поэтому принимаем три вида и сами приводим к нужному:
+///   * настоящий PEM с переносами — как есть;
+///   * одну строку, где переносы записаны как `\n` — разворачиваем;
+///   * base64 от всего файла — раскодируем.
+///
+/// Это дешевле, чем инструкция «вставьте многострочное значение»: инструкцию
+/// прочитают один раз, а ошибутся при каждом обновлении ключа.
+fn normalize_pem(raw: &str) -> String {
+    let s = raw.trim();
+    if s.contains("BEGIN") {
+        // Литеральные \n превращаем в настоящие переносы; настоящие не трогаем.
+        return s.replace("\\n", "\n");
+    }
+    let engine = base64::engine::general_purpose::STANDARD;
+    match engine.decode(s.replace(['\n', '\r', ' '], "")) {
+        Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|_| s.to_string()),
+        Err(_) => s.to_string(),
+    }
 }
 
 /// Кто отправитель: адрес почты или сайта. Push-службы требуют контакт, чтобы
@@ -304,6 +334,32 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
         assert!(h.contains(", k=BJ12"), "открытый ключ в заголовке: {h}");
         let jwt = h.trim_start_matches("vapid t=").split(", k=").next().unwrap();
         assert_eq!(jwt.split('.').count(), 3, "JWT из трёх частей: {jwt}");
+    }
+
+    /// Ключ принимается в трёх видах: многострочный PEM, одна строка с
+    /// литеральными \n и base64 от всего файла. Иначе человек, вставляя секрет
+    /// в однострочное поле, каждый раз выбирает между «сломать формат» и
+    /// «мучиться с переносами».
+    #[test]
+    fn ключ_принимается_в_любом_виде() {
+        let pem = TEST_PEM.trim();
+
+        // Как есть.
+        assert!(normalize_pem(pem).contains("BEGIN PRIVATE KEY"));
+        assert!(build_vapid(&normalize_pem(pem), "K", "mailto:a@b.c", "https://fcm.googleapis.com/x", 0).is_some());
+
+        // Одной строкой, переносы записаны как \n.
+        let one_line = pem.replace('\n', "\\n");
+        assert!(!one_line.contains('\n'), "проба действительно однострочная");
+        let restored = normalize_pem(&one_line);
+        assert!(build_vapid(&restored, "K", "mailto:a@b.c", "https://fcm.googleapis.com/x", 0).is_some(),
+            "подпись собирается из однострочного ключа");
+
+        // base64 от всего файла.
+        let b64 = base64::engine::general_purpose::STANDARD.encode(pem);
+        let restored = normalize_pem(&b64);
+        assert!(restored.contains("BEGIN PRIVATE KEY"), "base64 раскодирован");
+        assert!(build_vapid(&restored, "K", "mailto:a@b.c", "https://fcm.googleapis.com/x", 0).is_some());
     }
 
     /// Негодный ключ не превращается в «отправлено»: подписи просто нет.
