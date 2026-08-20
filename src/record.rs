@@ -80,6 +80,11 @@ pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) 
     live.anchor = ev.anchor;
     svod_kernel::events::publish(state, live);
 
+    // Push: пустое уведомление в браузер, чтобы оно дошло при закрытой вкладке.
+    // Best-effort и НЕ блокирует ответ: доставка не должна влиять на результат
+    // действия, ради которого уведомление возникло.
+    crate::push::notify_subscribers(state, &recipients).await;
+
     // Email-канал (БД + env-переопределения). Отправка асинхронная — не блокирует
     // ответ на действие; ошибки доставки логируются.
     // Настройки берём из снимка в реестре: почте не нужно знать, кто и как их

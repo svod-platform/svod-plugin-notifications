@@ -23,3 +23,19 @@ tokio = { version = "1", features = ["rt", "macros"] }
 anyhow = "1"
 diesel-async = { version = "0.9", features = ["postgres", "deadpool"] }
 diesel = { version = "2.3", default-features = false, features = ["postgres_backend", "uuid", "chrono"] }
+# Web Push. Подпись VAPID — это обычный JWT на ES256, отдельная крипто-библиотека
+# не нужна: jsonwebtoken уже умеет. Отправка — обычный POST на адрес подписки.
+# use_pem — чтобы читать закрытый ключ VAPID из PEM, как его отдаёт openssl.
+jsonwebtoken = { version = "11", default-features = false, features = [
+	"rust_crypto",
+	"use_pem",
+] }
+# Набор фич — как у плагина входа: один способ ходить наружу на весь проект.
+reqwest = { version = "0.13", default-features = false, features = [
+	"json",
+	"rustls-no-provider",
+	"rustls-native-certs",
+	"http2",
+] }
+base64 = "0.23"
+serde_json = "1"

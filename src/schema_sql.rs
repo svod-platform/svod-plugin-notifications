@@ -35,4 +35,20 @@ CREATE INDEX idx_notifications_recipient ON notifications USING btree (recipient
         "2026-08-18-000000_notifications_anchor",
         "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS anchor uuid;",
     ),
+    // Подписки браузеров на push. Ключ — адрес подписки (endpoint): его выдаёт
+    // push-служба браузера, он же и отзывается, когда подписка протухла.
+    // p256dh и auth храним, хотя сейчас не используем: они понадобятся, если
+    // когда-нибудь начнём слать текст внутри push (см. push.rs, почему не шлём).
+    Migration::new(
+        "2026-08-20-000001_push_subscriptions",
+        "CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint text NOT NULL,
+    uid text NOT NULL,
+    p256dh text NOT NULL DEFAULT '',
+    auth text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT push_subscriptions_pkey PRIMARY KEY (endpoint)
+);
+CREATE INDEX IF NOT EXISTS idx_push_subscriptions_uid ON push_subscriptions USING btree (uid);",
+    ),
 ];

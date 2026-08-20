@@ -13,7 +13,7 @@ use uuid::Uuid;
 use svod_kernel::error::ApiResult;
 use svod_kernel::storage::{PgPool, Storage, internal};
 
-use crate::store::{Notification, NotificationRepo};
+use crate::store::{Notification, PushSubscription, NotificationRepo};
 
 diesel::table! {
 notifications (id) {
@@ -26,6 +26,16 @@ notifications (id) {
     read -> Bool,
     created_at -> Timestamptz,
     anchor -> Nullable<Uuid>,
+}
+}
+
+diesel::table! {
+push_subscriptions (endpoint) {
+    endpoint -> Text,
+    uid -> Text,
+    p256dh -> Text,
+    auth -> Text,
+    created_at -> Timestamptz,
 }
 }
 
@@ -87,6 +97,61 @@ impl NotificationRepo for PgNotifications {
         let mut conn = self.pool.get().await.map_err(internal)?;
         diesel::insert_into(notifications::table)
             .values(&new_rows)
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn list_push_subscriptions(&self, uid: &str) -> ApiResult<Vec<PushSubscription>> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        let rows: Vec<(String, String, String, String)> = push_subscriptions::table
+            .filter(push_subscriptions::uid.eq(uid))
+            .select((
+                push_subscriptions::endpoint,
+                push_subscriptions::uid,
+                push_subscriptions::p256dh,
+                push_subscriptions::auth,
+            ))
+            .load(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(rows
+            .into_iter()
+            .map(|(endpoint, uid, p256dh, auth)| PushSubscription {
+                endpoint,
+                uid,
+                p256dh,
+                auth,
+            })
+            .collect())
+    }
+
+    async fn save_push_subscription(&self, sub: PushSubscription) -> ApiResult<()> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        diesel::insert_into(push_subscriptions::table)
+            .values((
+                push_subscriptions::endpoint.eq(&sub.endpoint),
+                push_subscriptions::uid.eq(&sub.uid),
+                push_subscriptions::p256dh.eq(&sub.p256dh),
+                push_subscriptions::auth.eq(&sub.auth),
+            ))
+            .on_conflict(push_subscriptions::endpoint)
+            .do_update()
+            .set((
+                push_subscriptions::uid.eq(&sub.uid),
+                push_subscriptions::p256dh.eq(&sub.p256dh),
+                push_subscriptions::auth.eq(&sub.auth),
+            ))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn delete_push_subscription(&self, endpoint: &str) -> ApiResult<()> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        diesel::delete(push_subscriptions::table.filter(push_subscriptions::endpoint.eq(endpoint)))
             .execute(&mut *conn)
             .await
             .map_err(internal)?;
@@ -161,12 +226,36 @@ impl NotificationRepo for PgNotifications {
 #[derive(Default)]
 pub struct MemNotifications {
     rows: RwLock<Vec<Notification>>,
+    subs: RwLock<Vec<PushSubscription>>,
 }
 
 #[async_trait]
 impl NotificationRepo for MemNotifications {
     async fn insert_notifications(&self, rows: Vec<Notification>) -> ApiResult<()> {
         self.rows.write().unwrap().extend(rows);
+        Ok(())
+    }
+
+    async fn list_push_subscriptions(&self, uid: &str) -> ApiResult<Vec<PushSubscription>> {
+        Ok(self
+            .subs
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|s| s.uid == uid)
+            .cloned()
+            .collect())
+    }
+
+    async fn save_push_subscription(&self, sub: PushSubscription) -> ApiResult<()> {
+        let mut g = self.subs.write().unwrap();
+        g.retain(|s| s.endpoint != sub.endpoint);
+        g.push(sub);
+        Ok(())
+    }
+
+    async fn delete_push_subscription(&self, endpoint: &str) -> ApiResult<()> {
+        self.subs.write().unwrap().retain(|s| s.endpoint != endpoint);
         Ok(())
     }
     async fn list_notifications(&self, recipient: &str) -> ApiResult<Vec<Notification>> {

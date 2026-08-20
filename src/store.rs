@@ -31,11 +31,31 @@ pub struct Notification {
     pub anchor: Option<Uuid>,
 }
 
+/// Подписка браузера на push. Ключ — адрес, выданный push-службой.
+#[derive(Debug, Clone)]
+pub struct PushSubscription {
+    pub endpoint: String,
+    /// Логин получателя (тот же ключ, что у уведомлений).
+    pub uid: String,
+    /// Ключи шифрования тела. Сейчас не используются — шлём пустой push, — но
+    /// хранятся: без них нельзя будет начать слать текст, не переподписав всех.
+    pub p256dh: String,
+    pub auth: String,
+}
+
 /// Суб-порт: in-app уведомления (порт плагина `notifications`).
 #[async_trait]
 pub trait NotificationRepo: Send + Sync {
     /// Сохранить уведомления (по одному на получателя). Best-effort на стороне вызова.
     async fn insert_notifications(&self, rows: Vec<Notification>) -> ApiResult<()>;
+
+    /// Подписки человека на push (может быть несколько: телефон, ноутбук).
+    async fn list_push_subscriptions(&self, uid: &str) -> ApiResult<Vec<PushSubscription>>;
+    /// Сохранить подписку. Повтор по тому же адресу — обновление, а не дубль:
+    /// браузер присылает один и тот же адрес при каждом заходе.
+    async fn save_push_subscription(&self, sub: PushSubscription) -> ApiResult<()>;
+    /// Убрать подписку: человек отписался или служба ответила «её больше нет».
+    async fn delete_push_subscription(&self, endpoint: &str) -> ApiResult<()>;
     /// Уведомления получателя — свежие сначала.
     async fn list_notifications(&self, recipient: &str) -> ApiResult<Vec<Notification>>;
     /// Пометить все уведомления получателя прочитанными.

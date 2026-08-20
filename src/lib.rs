@@ -4,6 +4,7 @@
 //! Материализация уведомлений по событиям жизненного цикла (`record`) живёт в
 //! продукте (`api::handlers::notifications`) — она кросс-каттинг (email/адресаты,
 //! завязана на auth/настройки/email), а плагин отвечает за чтение/маршруты/тумблер.
+pub mod push;
 pub mod openapi;
 pub mod pg;
 pub mod record;
@@ -188,6 +189,11 @@ impl Plugin for NotificationsPlugin {
                 "/notifications/{id}/read",
                 axum::routing::post(read_notification),
             )
+            // Web Push: ключ для подписки и сама подписка. Ключ отдаём и гостю —
+            // он публичный по назначению, а подписка уже требует входа.
+            .route("/push/key", get(push::key))
+            .route("/push/subscribe", axum::routing::post(push::subscribe))
+            .route("/push/unsubscribe", axum::routing::post(push::unsubscribe))
     }
 
     fn nav(&self) -> Vec<NavContribution> {
