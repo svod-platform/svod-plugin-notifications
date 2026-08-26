@@ -157,6 +157,25 @@ impl Plugin for NotificationsPlugin {
     }
 
     fn wire(&self, platform: &AppState) {
+        // Кто исполняет отложенные письма. Регистрируем здесь, а не в
+        // provide_ports: там реестр служб ещё собирается, а обработчику нужен
+        // готовый — он через него берёт почтовый канал и настройки НА МОМЕНТ
+        // отправки, а не на момент постановки в очередь.
+        if let Some(q) = platform.get::<dyn svod_kernel::jobs::JobQueue>() {
+            let app = platform.clone();
+            q.register(
+                record::EMAIL_JOB,
+                std::sync::Arc::new(move |payload: Vec<u8>| {
+                    let app = app.clone();
+                    Box::pin(async move {
+                        let l: record::Letter = serde_json::from_slice(&payload)?;
+                        let settings = svod_kernel::settings_snapshot::current(&app);
+                        svod_kernel::mailer::send(&app, &settings, &l.to, &l.subject, &l.body).await
+                    })
+                }),
+            );
+        }
+
         // Превращение события в персональные уведомления — дело этого плагина.
         // Состояние захватываем здесь: так плагин не обращается к глобальной
         // статике процесса и работает со СВОИМ реестром служб.
@@ -192,6 +211,7 @@ impl Plugin for NotificationsPlugin {
             // Web Push: ключ для подписки и сама подписка. Ключ отдаём и гостю —
             // он публичный по назначению, а подписка уже требует входа.
             .route("/push/key", get(push::key))
+            .route("/push/devices", get(push::devices))
             .route("/push/subscribe", axum::routing::post(push::subscribe))
             .route("/push/unsubscribe", axum::routing::post(push::unsubscribe))
     }

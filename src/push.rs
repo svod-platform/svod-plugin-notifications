@@ -165,6 +165,10 @@ pub(crate) async fn notify_subscribers(state: &svod_kernel::AppState, recipients
         return;
     };
     let client = reqwest::Client::new();
+    // Считаем отправленное: без этого «push не пришёл» неотличимо от «push не
+    // отправляли». Первая же проверка на живых людях уткнулась ровно в это.
+    let mut sent = 0usize;
+    let mut failed = 0usize;
     for uid in recipients {
         let subs = match repo.list_push_subscriptions(uid).await {
             Ok(s) => s,
@@ -190,15 +194,48 @@ pub(crate) async fn notify_subscribers(state: &svod_kernel::AppState, recipients
             match res {
                 Ok(r) if r.status() == StatusCode::NOT_FOUND || r.status() == StatusCode::GONE => {
                     // Так браузер сообщает, что подписки больше нет.
+                    tracing::info!(uid = %uid, status = %r.status(), "подписка устарела — убираю");
                     let _ = repo.delete_push_subscription(&sub.endpoint).await;
+                    failed += 1;
                 }
                 Ok(r) if !r.status().is_success() => {
-                    tracing::warn!(status = %r.status(), "push не принят службой доставки");
+                    let status = r.status();
+                    // Текст ответа службы — единственное, что объясняет отказ:
+                    // FCM пишет туда и про негодную подпись, и про чужой ключ.
+                    let body = r.text().await.unwrap_or_default();
+                    tracing::warn!(
+                        uid = %uid,
+                        %status,
+                        body = %body.chars().take(200).collect::<String>(),
+                        "push не принят службой доставки"
+                    );
+                    failed += 1;
                 }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("push не отправлен: {e}"),
+                Ok(r) => {
+                    tracing::info!(
+                        uid = %uid,
+                        status = %r.status(),
+                        service = %origin_of(&sub.endpoint).unwrap_or_default(),
+                        "push отправлен"
+                    );
+                    sent += 1;
+                }
+                Err(e) => {
+                    tracing::warn!(uid = %uid, "push не отправлен: {e}");
+                    failed += 1;
+                }
             }
         }
+    }
+    if sent > 0 || failed > 0 {
+        tracing::info!(sent, failed, "рассылка push завершена");
+    } else {
+        // Ни одной подписки: канал включён, но никто не подписан. Молчание в
+        // этом случае — самый частый повод решить, что «push не работает».
+        tracing::info!(
+            recipients = recipients.len(),
+            "push никому не ушёл: подписок нет"
+        );
     }
 }
 
@@ -256,6 +293,42 @@ pub async fn subscribe(
         })
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceView {
+    /// Служба доставки — по ней узнаётся браузер: Google для Chrome и
+    /// производных, Apple для Safari, Mozilla для Firefox.
+    pub service: String,
+    /// Хвост адреса подписки: по нему можно отличить одно устройство от другого,
+    /// не показывая адрес целиком (он secret-like: по нему шлют push).
+    pub tail: String,
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/push/devices", tag = "notifications",
+    description = "Устройства, подписанные на push. Нужен, чтобы понимать, куда \
+уходят уведомления: подписок бывает несколько, и успешная отправка могла уйти \
+в браузер, в который человек сейчас не смотрит.",
+    responses((status = 200, body = [DeviceView]), (status = 401))
+)]
+pub async fn devices(
+    State(cx): State<NotificationsCtx>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<Vec<DeviceView>>> {
+    if user.is_guest() {
+        return Err(AppError::Unauthorized);
+    }
+    let subs = cx.repo.list_push_subscriptions(&user.sub).await?;
+    Ok(Json(
+        subs.iter()
+            .map(|s| DeviceView {
+                service: origin_of(&s.endpoint).unwrap_or_default(),
+                tail: s.endpoint.chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect(),
+            })
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

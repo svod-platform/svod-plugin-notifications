@@ -38,6 +38,18 @@ async fn resolve_recipients(
 /// `platform::current()` — плагин ходил в реестр служб мимо реестра, через
 /// статику процесса, и второе приложение в том же процессе получило бы чужие
 /// порты. Теперь ссылку захватывает регистрация в `Plugin::wire`.
+/// Вид работы: отправка одного письма.
+pub const EMAIL_JOB: &str = "notifications.email";
+
+/// Письмо в очереди. Настройки почты сюда НЕ кладём: они могут смениться, пока
+/// письмо ждёт, и брать их надо на момент отправки, а не постановки.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Letter {
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+}
+
 pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) {
     let recipients = resolve_recipients(state, ev, actor_sub).await;
     if recipients.is_empty() {
@@ -101,14 +113,21 @@ pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) 
             let s = settings.clone();
             let body = ev.message.clone();
             let subj = subject.clone();
-            // Канал почты — порт приложения; ссылку на реестр служб уносим в
-            // фоновую задачу вместе с письмом.
+            // В очередь, а не в spawn. Раньше неудачная отправка превращалась в
+            // строчку журнала: человек не получил напоминание, и узнать об этом
+            // было неоткуда. Теперь письмо переживает перезапуск и получает
+            // повторы. Нет плагина очереди — отправляем сразу, как раньше.
             let app = state.clone();
-            tokio::spawn(async move {
-                if let Err(e) = svod_kernel::mailer::send(&app, &s, &addr, &subj, &body).await {
-                    tracing::warn!("email not sent ({addr}): {e}");
-                }
-            });
+            let letter = Letter {
+                to: addr.clone(),
+                subject: subj.clone(),
+                body: body.clone(),
+            };
+            let payload = serde_json::to_vec(&letter).unwrap_or_default();
+            svod_kernel::jobs::enqueue(state, EMAIL_JOB, payload, move || async move {
+                svod_kernel::mailer::send(&app, &s, &addr, &subj, &body).await
+            })
+            .await;
         }
     }
 }
