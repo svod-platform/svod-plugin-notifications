@@ -155,6 +155,7 @@ mod tests {
             email: Some(format!("{username}@hse.ru")),
             role: role.into(),
             avatar_url: None,
+            timezone: None,
         }
     }
 
