@@ -10,7 +10,8 @@ edition = "2024"
 # Plugin. Материализация уведомлений по событиям (record: email/адресаты) остаётся
 # в продукте (api::handlers::notifications) — она завязана на auth/настройки/email.
 [dependencies]
-svod-kernel = { version = ">=0.1, <0.2", registry = "hse-t1-fkn" }
+# Требуется 0.1.2: код опирается на jobs::enqueue, которого в 0.1.1 нет.
+svod-kernel = { version = ">=0.1.2, <0.2", registry = "hse-t1-fkn" }
 axum = "0.8"
 utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
 serde = { version = "1", features = ["derive"] }
