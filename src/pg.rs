@@ -13,7 +13,7 @@ use uuid::Uuid;
 use svod_kernel::error::ApiResult;
 use svod_kernel::storage::{PgPool, Storage, internal};
 
-use crate::store::{Notification, PushSubscription, NotificationRepo};
+use crate::store::{Notification, NotificationRepo, PushSubscription};
 
 diesel::table! {
 notifications (id) {
@@ -255,7 +255,10 @@ impl NotificationRepo for MemNotifications {
     }
 
     async fn delete_push_subscription(&self, endpoint: &str) -> ApiResult<()> {
-        self.subs.write().unwrap().retain(|s| s.endpoint != endpoint);
+        self.subs
+            .write()
+            .unwrap()
+            .retain(|s| s.endpoint != endpoint);
         Ok(())
     }
     async fn list_notifications(&self, recipient: &str) -> ApiResult<Vec<Notification>> {

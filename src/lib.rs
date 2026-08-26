@@ -4,9 +4,9 @@
 //! Материализация уведомлений по событиям жизненного цикла (`record`) живёт в
 //! продукте (`api::handlers::notifications`) — она кросс-каттинг (email/адресаты,
 //! завязана на auth/настройки/email), а плагин отвечает за чтение/маршруты/тумблер.
-pub mod push;
 pub mod openapi;
 pub mod pg;
+pub mod push;
 pub mod record;
 mod schema_sql;
 pub mod store;

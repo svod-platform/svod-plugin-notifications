@@ -117,7 +117,13 @@ struct VapidClaims {
 /// Google, нельзя предъявить Apple. Поэтому подписываем на каждую службу
 /// отдельно, а не один раз на всех.
 fn vapid_header(endpoint: &str) -> Option<String> {
-    build_vapid(&private_key()?, &public_key()?, &contact(), endpoint, now_secs())
+    build_vapid(
+        &private_key()?,
+        &public_key()?,
+        &contact(),
+        endpoint,
+        now_secs(),
+    )
 }
 
 fn now_secs() -> u64 {
@@ -132,13 +138,7 @@ fn now_secs() -> u64 {
 /// Так она проверяется тестом на настоящем ключе. Пока чтение окружения было
 /// внутри, тесты дрались за общие на процесс переменные и падали через раз —
 /// зелёный результат зависел от порядка запуска, а это хуже красного.
-fn build_vapid(
-    pem: &str,
-    pubkey: &str,
-    contact: &str,
-    endpoint: &str,
-    now: u64,
-) -> Option<String> {
+fn build_vapid(pem: &str, pubkey: &str, contact: &str, endpoint: &str, now: u64) -> Option<String> {
     let claims = VapidClaims {
         aud: origin_of(endpoint)?,
         exp: now + 12 * 3600,
@@ -325,7 +325,15 @@ pub async fn devices(
         subs.iter()
             .map(|s| DeviceView {
                 service: origin_of(&s.endpoint).unwrap_or_default(),
-                tail: s.endpoint.chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect(),
+                tail: s
+                    .endpoint
+                    .chars()
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect(),
             })
             .collect(),
     ))
@@ -401,11 +409,21 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
     #[test]
     fn заголовок_vapid_подписывается_настоящим_ключом() {
         let pem = TEST_PEM;
-        let h = build_vapid(pem, "BJ12", "mailto:a@b.c", "https://fcm.googleapis.com/fcm/send/x", 1_000_000)
-            .expect("подпись получилась");
+        let h = build_vapid(
+            pem,
+            "BJ12",
+            "mailto:a@b.c",
+            "https://fcm.googleapis.com/fcm/send/x",
+            1_000_000,
+        )
+        .expect("подпись получилась");
         assert!(h.starts_with("vapid t="), "{h}");
         assert!(h.contains(", k=BJ12"), "открытый ключ в заголовке: {h}");
-        let jwt = h.trim_start_matches("vapid t=").split(", k=").next().unwrap();
+        let jwt = h
+            .trim_start_matches("vapid t=")
+            .split(", k=")
+            .next()
+            .unwrap();
         assert_eq!(jwt.split('.').count(), 3, "JWT из трёх частей: {jwt}");
     }
 
@@ -419,26 +437,65 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
 
         // Как есть.
         assert!(normalize_pem(pem).contains("BEGIN PRIVATE KEY"));
-        assert!(build_vapid(&normalize_pem(pem), "K", "mailto:a@b.c", "https://fcm.googleapis.com/x", 0).is_some());
+        assert!(
+            build_vapid(
+                &normalize_pem(pem),
+                "K",
+                "mailto:a@b.c",
+                "https://fcm.googleapis.com/x",
+                0
+            )
+            .is_some()
+        );
 
         // Одной строкой, переносы записаны как \n.
         let one_line = pem.replace('\n', "\\n");
         assert!(!one_line.contains('\n'), "проба действительно однострочная");
         let restored = normalize_pem(&one_line);
-        assert!(build_vapid(&restored, "K", "mailto:a@b.c", "https://fcm.googleapis.com/x", 0).is_some(),
-            "подпись собирается из однострочного ключа");
+        assert!(
+            build_vapid(
+                &restored,
+                "K",
+                "mailto:a@b.c",
+                "https://fcm.googleapis.com/x",
+                0
+            )
+            .is_some(),
+            "подпись собирается из однострочного ключа"
+        );
 
         // base64 от всего файла.
         let b64 = base64::engine::general_purpose::STANDARD.encode(pem);
         let restored = normalize_pem(&b64);
-        assert!(restored.contains("BEGIN PRIVATE KEY"), "base64 раскодирован");
-        assert!(build_vapid(&restored, "K", "mailto:a@b.c", "https://fcm.googleapis.com/x", 0).is_some());
+        assert!(
+            restored.contains("BEGIN PRIVATE KEY"),
+            "base64 раскодирован"
+        );
+        assert!(
+            build_vapid(
+                &restored,
+                "K",
+                "mailto:a@b.c",
+                "https://fcm.googleapis.com/x",
+                0
+            )
+            .is_some()
+        );
     }
 
     /// Негодный ключ не превращается в «отправлено»: подписи просто нет.
     #[test]
     fn негодный_ключ_не_подписывает() {
-        assert!(build_vapid("не ключ", "BJ12", "mailto:a@b.c", "https://fcm.googleapis.com/x", 0).is_none());
+        assert!(
+            build_vapid(
+                "не ключ",
+                "BJ12",
+                "mailto:a@b.c",
+                "https://fcm.googleapis.com/x",
+                0
+            )
+            .is_none()
+        );
     }
 
     /// Неподдерживаемый адрес подписки тоже не подписывается — иначе мы бы
