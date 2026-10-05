@@ -32,15 +32,16 @@ jsonwebtoken = { version = "11", default-features = false, features = [
 	"use_pem",
 ] }
 # Набор фич — как у плагина входа: один способ ходить наружу на весь проект.
-# Корни доверия — ВСТРОЕННЫЕ (webpki-roots), как у плагина входа. Системные
+# Корни доверия — ВСТРОЕННЫЕ (webpki-root-certs), как у плагина входа. Системные
 # (rustls-native-certs) в тонком контейнере могут отсутствовать, и тогда
 # соединение со службой доставки не соберётся — а выглядит это как молча
 # неотправленный push.
 reqwest = { version = "0.13", default-features = false, features = [
 	"json",
 	"rustls-no-provider",
-	"webpki-roots",
 	"http2",
 ] }
+# Встроенные корни Mozilla: reqwest 0.13.2+ убрал фичу webpki-roots, отдаём их сами.
+webpki-root-certs = "1"
 base64 = "0.23"
 serde_json = "1"

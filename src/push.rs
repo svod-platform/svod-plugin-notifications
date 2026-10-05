@@ -164,7 +164,10 @@ pub(crate) async fn notify_subscribers(state: &svod_kernel::AppState, recipients
     let Some(repo) = state.get::<dyn crate::store::NotificationRepo>() else {
         return;
     };
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .tls_certs_only(builtin_roots())
+        .build()
+        .expect("reqwest client");
     // Считаем отправленное: без этого «push не пришёл» неотличимо от «push не
     // отправляли». Первая же проверка на живых людях уткнулась ровно в это.
     let mut sent = 0usize;
@@ -376,6 +379,14 @@ pub(crate) fn key_looks_valid(k: &str) -> bool {
         Ok(bytes) => bytes.len() == 65 && bytes[0] == 4,
         Err(_) => false,
     }
+}
+
+/// Встроенные корни Mozilla (`webpki-root-certs`): не зависим от того, положены ли
+/// в контейнер системные сертификаты. DER для rustls не разбирается — ошибок нет.
+fn builtin_roots() -> impl Iterator<Item = reqwest::Certificate> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .flat_map(|c| reqwest::Certificate::from_der(c))
 }
 
 #[cfg(test)]
