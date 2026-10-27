@@ -1,6 +1,6 @@
 [package]
 name = "svod-plugin-notifications"
-version = "0.1.3"
+version = "0.1.4"
 # Версионируется независимо от продукта: совместимость с ядром и другими
 # плагинами объявлена в паспорте (`PluginManifest`) и проверяется на старте.
 edition = "2024"
@@ -28,7 +28,7 @@ diesel = { version = "2.3", default-features = false, features = ["postgres_back
 # не нужна: jsonwebtoken уже умеет. Отправка — обычный POST на адрес подписки.
 # use_pem — чтобы читать закрытый ключ VAPID из PEM, как его отдаёт openssl.
 jsonwebtoken = { version = "11", default-features = false, features = [
-	"rust_crypto",
+	"aws_lc_rs",
 	"use_pem",
 ] }
 # Набор фич — как у плагина входа: один способ ходить наружу на весь проект.
