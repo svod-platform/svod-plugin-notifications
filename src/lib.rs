@@ -127,7 +127,7 @@ impl Plugin for NotificationsPlugin {
         PluginManifest {
             id: "notifications",
             version: env!("CARGO_PKG_VERSION"),
-            kernel: ">=0.1.2, <0.2",
+            kernel: ">=0.2, <0.3",
             name: "Уведомления",
             deps: &[],
             default_enabled: true,
