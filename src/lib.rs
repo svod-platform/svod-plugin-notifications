@@ -170,7 +170,17 @@ impl Plugin for NotificationsPlugin {
                     Box::pin(async move {
                         let l: record::Letter = serde_json::from_slice(&payload)?;
                         let settings = svod_kernel::settings_snapshot::current(&app);
-                        svod_kernel::mailer::send(&app, &settings, &l.to, &l.subject, &l.body).await
+                        match &l.card {
+                            Some(card) => {
+                                svod_kernel::mailer::send_letter(&app, &settings, &l.to, card).await
+                            }
+                            None => {
+                                svod_kernel::mailer::send(
+                                    &app, &settings, &l.to, &l.subject, &l.body,
+                                )
+                                .await
+                            }
+                        }
                     })
                 }),
             );
