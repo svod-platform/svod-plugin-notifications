@@ -48,6 +48,18 @@ pub struct Letter {
     pub to: String,
     pub subject: String,
     pub body: String,
+    /// Письмо-карточка (HTML + текст). Письма, поставленные в очередь прежней
+    /// версией, его не содержат — они уходят текстом, как раньше.
+    #[serde(default)]
+    pub card: Option<svod_kernel::mailer::Letter>,
+}
+
+/// Ссылка на объект события по шаблону из `NOTIFY_LINK_TEMPLATE`
+/// (`https://host/objects/{id}`): маршрут интерфейса знает продукт, не плагин.
+/// Без шаблона или без объекта ссылки нет.
+fn object_link(template: Option<&str>, id: Uuid) -> Option<String> {
+    let t = template?.trim();
+    (!t.is_empty() && !id.is_nil()).then(|| t.replace("{id}", &id.to_string()))
 }
 
 pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) {
@@ -103,7 +115,22 @@ pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) 
     // собирает, — только что они есть.
     let settings = svod_kernel::settings_snapshot::current(state);
     if settings.email_configured() {
-        let subject = format!("{}: уведомление", settings.org_name);
+        let template = std::env::var("NOTIFY_LINK_TEMPLATE").ok();
+        let card = svod_kernel::mailer::Letter {
+            product: settings.org_name.clone(),
+            title: ev.message.clone(),
+            lead: if ev.actor.trim().is_empty() {
+                String::new()
+            } else {
+                format!("Автор действия: {}", ev.actor.trim())
+            },
+            action: object_link(template.as_deref(), ev.object_id)
+                .map(|url| ("Открыть в реестре".to_string(), url)),
+            footnote: "Письмо отправлено автоматически, отвечать на него не нужно. \
+                       Все уведомления собраны в разделе «Уведомления»."
+                .into(),
+        };
+        let subject = card.title.clone();
         for recipient in &recipients {
             // Адрес — из справочника людей платформы: он и объединяет источники
             // (встроенные учётки, локальные пользователи, директория MDM).
@@ -111,8 +138,6 @@ pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) 
                 continue;
             };
             let s = settings.clone();
-            let body = ev.message.clone();
-            let subj = subject.clone();
             // В очередь, а не в spawn. Раньше неудачная отправка превращалась в
             // строчку журнала: человек не получил напоминание, и узнать об этом
             // было неоткуда. Теперь письмо переживает перезапуск и получает
@@ -120,12 +145,14 @@ pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) 
             let app = state.clone();
             let letter = Letter {
                 to: addr.clone(),
-                subject: subj.clone(),
-                body: body.clone(),
+                subject: subject.clone(),
+                body: card.text(),
+                card: Some(card.clone()),
             };
             let payload = serde_json::to_vec(&letter).unwrap_or_default();
+            let card = card.clone();
             svod_kernel::jobs::enqueue(state, EMAIL_JOB, payload, move || async move {
-                svod_kernel::mailer::send(&app, &s, &addr, &subj, &body).await
+                svod_kernel::mailer::send_letter(&app, &s, &addr, &card).await
             })
             .await;
         }
@@ -135,6 +162,23 @@ pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ссылка_на_объект_по_шаблону() {
+        let id = Uuid::from_u128(1);
+        let t = Some("https://r.example/objects/{id}");
+        assert_eq!(
+            object_link(t, id).as_deref(),
+            Some("https://r.example/objects/00000000-0000-0000-0000-000000000001")
+        );
+        assert_eq!(object_link(None, id), None);
+        assert_eq!(object_link(Some("  "), id), None);
+        assert_eq!(
+            object_link(t, Uuid::nil()),
+            None,
+            "у события без объекта ссылки нет"
+        );
+    }
     use svod_kernel::directory::{Directory, DirectoryEntry};
 
     /// Справочник людей установки — за швом платформы; здесь подставляем свой.
