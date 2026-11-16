@@ -54,6 +54,12 @@ pub struct Letter {
     pub card: Option<svod_kernel::mailer::Letter>,
 }
 
+/// Слать ли письмо: исключённому из почты в настройках — только то, что
+/// адресовано ему лично (он автор), а не всей роли («новая версия на проверку»).
+fn wants_email(exclude: &[String], ev: &Event, recipient: &str) -> bool {
+    !exclude.iter().any(|x| x == recipient) || ev.audience_users.iter().any(|u| u == recipient)
+}
+
 /// Ссылка на объект события по шаблону из `NOTIFY_LINK_TEMPLATE`
 /// (`https://host/objects/{id}`): маршрут интерфейса знает продукт, не плагин.
 /// Без шаблона или без объекта ссылки нет.
@@ -131,7 +137,10 @@ pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) 
                 .into(),
         };
         let subject = card.title.clone();
-        for recipient in &recipients {
+        for recipient in recipients
+            .iter()
+            .filter(|r| wants_email(&settings.notify_email_exclude, ev, r))
+        {
             // Адрес — из справочника людей платформы: он и объединяет источники
             // (встроенные учётки, локальные пользователи, директория MDM).
             let Some(addr) = svod_kernel::directory::email_of(state, recipient).await else {
@@ -162,6 +171,19 @@ pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn исключённый_не_получает_писем_роли_но_получает_свои() {
+        let mut ev = event(&["admin"], &[]);
+        let ex = vec!["salekh".to_string()];
+        assert!(
+            !wants_email(&ex, &ev, "salekh"),
+            "письмо всем администраторам"
+        );
+        assert!(wants_email(&ex, &ev, "ivanov"));
+        ev.audience_users = vec!["salekh".into()];
+        assert!(wants_email(&ex, &ev, "salekh"), "письмо ему как автору");
+    }
 
     #[test]
     fn ссылка_на_объект_по_шаблону() {
