@@ -37,6 +37,7 @@ impl FromRef<AppState> for NotificationsCtx {
 use svod_kernel::error::{ApiResult, AppError};
 use svod_kernel::plugin::{NavContribution, Plugin, PluginManifest};
 use svod_kernel::session::CurrentUser;
+use svod_kernel::storage::Storage;
 
 #[utoipa::path(
     get, path = "/api/v1/notifications", tag = "notifications",
@@ -127,11 +128,11 @@ impl Plugin for NotificationsPlugin {
         PluginManifest {
             id: "notifications",
             version: env!("CARGO_PKG_VERSION"),
-            kernel: ">=0.2, <0.3",
+            kernel: "0.3",
             name: "Уведомления",
             deps: &[],
             default_enabled: true,
-            requires: &[<dyn store::NotificationRepo as Port>::NAME],
+            requires: &[Storage::NAME, <dyn store::NotificationRepo as Port>::NAME],
             provides: &[],
             features: &[],
         }
@@ -140,10 +141,10 @@ impl Plugin for NotificationsPlugin {
     /// Своя таблица уведомлений — своя реализация порта.
     async fn provide_ports(
         &self,
-        storage: &svod_kernel::storage::Storage,
         platform: &mut svod_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
-        let repo = pg::store(storage);
+        let storage = platform.require::<Storage>();
+        let repo = pg::store(&storage);
         platform.provide::<dyn store::NotificationRepo>(repo.clone());
         // Переезд уведомлений при смене логина — часть владения этими данными.
         platform.provide::<dyn svod_kernel::authorship::Authorship>(std::sync::Arc::new(
