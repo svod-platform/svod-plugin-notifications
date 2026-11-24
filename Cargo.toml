@@ -1,6 +1,6 @@
 [package]
 name = "svod-plugin-notifications"
-version = "0.2.2"
+version = "0.3.0"
 # Версионируется независимо от продукта: совместимость с ядром и другими
 # плагинами объявлена в паспорте (`PluginManifest`) и проверяется на старте.
 edition = "2024"
@@ -10,8 +10,7 @@ edition = "2024"
 # Plugin. Материализация уведомлений по событиям (record: email/адресаты) остаётся
 # в продукте (api::handlers::notifications) — она завязана на auth/настройки/email.
 [dependencies]
-# Требуется 0.1.2: код опирается на jobs::enqueue, которого в 0.1.1 нет.
-svod-kernel = { version = ">=0.2.4, <0.3", registry = "hse-t1-fkn" }
+svod-kernel = { version = "0.3", registry = "hse-t1-fkn" }
 axum = "0.8"
 utoipa = { version = "6", features = ["axum_extras", "uuid", "chrono"] }
 serde = { version = "1", features = ["derive"] }
