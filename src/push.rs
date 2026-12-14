@@ -42,14 +42,58 @@
 //! Первая команда даёт закрытый ключ (VAPID_PRIVATE_KEY, целиком в PEM), вторая
 //! — открытый в том виде, в каком его ждёт браузер (VAPID_PUBLIC_KEY).
 //! Закрытый ключ в репозиторий не кладётся и агентом не вводится.
-use axum::{Json, extract::State, http::StatusCode};
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use svod_kernel::error::{ApiResult, AppError};
 use svod_kernel::session::CurrentUser;
+use svod_kernel::{
+    AppState,
+    error::{ApiResult, AppError},
+    platform::{Platform, Port},
+    plugin::{Plugin, PluginManifest},
+};
 
 use crate::NotificationsCtx;
 use crate::store::PushSubscription;
+
+/// Доставка в браузер и HTTP-методы управления подписками.
+pub struct WebPushNotificationsPlugin;
+svod_kernel::port!(WebPushNotificationsPlugin, "WebPushNotifications");
+
+#[async_trait::async_trait]
+impl Plugin for WebPushNotificationsPlugin {
+    fn manifest(&self) -> PluginManifest {
+        crate::channel_manifest(
+            "notifications-web-push",
+            "Уведомления Web Push",
+            &[Self::NAME],
+        )
+    }
+
+    async fn provide_ports(&self, platform: &mut Platform) -> anyhow::Result<()> {
+        platform.provide(Arc::new(Self));
+        Ok(())
+    }
+
+    fn routes(&self) -> Router<AppState> {
+        Router::new()
+            .route("/push/key", get(key))
+            .route("/push/devices", get(devices))
+            .route("/push/subscribe", post(subscribe))
+            .route("/push/unsubscribe", post(unsubscribe))
+    }
+
+    fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
+        Some(<crate::openapi::WebPushApi as utoipa::OpenApi>::openapi())
+    }
+}
 
 /// Открытый ключ — его браузер подмешивает в подписку.
 fn public_key() -> Option<String> {
@@ -164,10 +208,13 @@ pub(crate) async fn notify_subscribers(state: &svod_kernel::AppState, recipients
     let Some(repo) = state.get::<dyn crate::store::NotificationRepo>() else {
         return;
     };
-    let client = reqwest::Client::builder()
-        .tls_certs_only(builtin_roots())
-        .build()
-        .expect("reqwest client");
+    let client = match crate::http_client().build() {
+        Ok(client) => client,
+        Err(e) => {
+            tracing::warn!("не удалось создать HTTP-клиент для Web Push: {e}");
+            return;
+        }
+    };
     // Считаем отправленное: без этого «push не пришёл» неотличимо от «push не
     // отправляли». Первая же проверка на живых людях уткнулась ровно в это.
     let mut sent = 0usize;
@@ -381,14 +428,6 @@ pub(crate) fn key_looks_valid(k: &str) -> bool {
     }
 }
 
-/// Встроенные корни Mozilla (`webpki-root-certs`): не зависим от того, положены ли
-/// в контейнер системные сертификаты. DER для rustls не разбирается — ошибок нет.
-fn builtin_roots() -> impl Iterator<Item = reqwest::Certificate> {
-    webpki_root_certs::TLS_SERVER_ROOT_CERTS
-        .iter()
-        .flat_map(|c| reqwest::Certificate::from_der(c))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,7 +462,8 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
     /// сделан openssl специально для теста, больше нигде не используется и
     /// ничего не защищает.
     #[test]
-    fn vapid_header_is_signed_with_a_real_key() {
+    fn vapid_header_is_signed_with_a_real_key() -> anyhow::Result<()> {
+        use anyhow::Context;
         let pem = TEST_PEM;
         let h = build_vapid(
             pem,
@@ -432,15 +472,15 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
             "https://fcm.googleapis.com/fcm/send/x",
             1_000_000,
         )
-        .expect("подпись получилась");
+        .context("подпись не получилась")?;
         assert!(h.starts_with("vapid t="), "{h}");
         assert!(h.contains(", k=BJ12"), "открытый ключ в заголовке: {h}");
-        let jwt = h
+        let (jwt, _) = h
             .trim_start_matches("vapid t=")
-            .split(", k=")
-            .next()
-            .unwrap();
+            .split_once(", k=")
+            .context("нет разделителя токена и ключа")?;
         assert_eq!(jwt.split('.').count(), 3, "JWT из трёх частей: {jwt}");
+        Ok(())
     }
 
     /// Ключ принимается в трёх видах: многострочный PEM, одна строка с

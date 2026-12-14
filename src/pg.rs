@@ -3,11 +3,14 @@
 //! Уведомления — блок платформы, но не всякий проект их держит именно так;
 //! поэтому и порт, и обе его реализации принадлежат плагину. Раньше строки и
 //! запросы лежали в общем репозитории продукта рядом с чужими портами.
-use std::sync::{Arc, RwLock};
+use std::{
+    collections::HashSet,
+    sync::{Arc, RwLock},
+};
 
 use async_trait::async_trait;
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use svod_kernel::error::ApiResult;
@@ -26,6 +29,14 @@ notifications (id) {
     read -> Bool,
     created_at -> Timestamptz,
     anchor -> Nullable<Uuid>,
+    recipient_uid -> Nullable<Text>,
+}
+}
+
+diesel::table! {
+notification_deliveries (delivery_id, recipient_uid) {
+    delivery_id -> Uuid,
+    recipient_uid -> Text,
 }
 }
 
@@ -51,6 +62,7 @@ struct NotifRow {
     occurred_at: String,
     read: bool,
     anchor: Option<Uuid>,
+    recipient_uid: Option<String>,
 }
 
 impl From<Notification> for NotifRow {
@@ -64,6 +76,7 @@ impl From<Notification> for NotifRow {
             occurred_at: n.occurred_at,
             read: n.read,
             anchor: n.anchor,
+            recipient_uid: None,
         }
     }
 }
@@ -87,6 +100,18 @@ pub struct PgNotifications {
     pool: PgPool,
 }
 
+macro_rules! inbox {
+    ($uid:expr, $recipient:expr) => {
+        notifications::table.filter(
+            notifications::recipient_uid
+                .eq($uid)
+                .or(notifications::recipient_uid
+                    .is_null()
+                    .and(notifications::recipient.eq($recipient))),
+        )
+    };
+}
+
 #[async_trait]
 impl NotificationRepo for PgNotifications {
     async fn insert_notifications(&self, rows: Vec<Notification>) -> ApiResult<()> {
@@ -101,6 +126,36 @@ impl NotificationRepo for PgNotifications {
             .await
             .map_err(internal)?;
         Ok(())
+    }
+
+    async fn insert_once(
+        &self,
+        delivery_id: Uuid,
+        recipient_uid: &str,
+        notification: Notification,
+    ) -> ApiResult<()> {
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        conn.transaction::<_, diesel::result::Error, _>(async |conn| {
+            let inserted = diesel::insert_into(notification_deliveries::table)
+                .values((
+                    notification_deliveries::delivery_id.eq(delivery_id),
+                    notification_deliveries::recipient_uid.eq(recipient_uid),
+                ))
+                .on_conflict_do_nothing()
+                .execute(conn)
+                .await?;
+            if inserted != 0 {
+                let mut row = NotifRow::from(notification);
+                row.recipient_uid = Some(recipient_uid.to_owned());
+                diesel::insert_into(notifications::table)
+                    .values(row)
+                    .execute(conn)
+                    .await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(internal)
     }
 
     async fn list_push_subscriptions(&self, uid: &str) -> ApiResult<Vec<PushSubscription>> {
@@ -158,10 +213,13 @@ impl NotificationRepo for PgNotifications {
         Ok(())
     }
 
-    async fn list_notifications(&self, recipient: &str) -> ApiResult<Vec<Notification>> {
+    async fn list_notifications_for(
+        &self,
+        uid: &str,
+        recipient: &str,
+    ) -> ApiResult<Vec<Notification>> {
         let mut conn = self.pool.get().await.map_err(internal)?;
-        let rows: Vec<NotifRow> = notifications::table
-            .filter(notifications::recipient.eq(recipient))
+        let rows: Vec<NotifRow> = inbox!(uid, recipient)
             .select(NotifRow::as_select())
             // Свежие сначала — по времени события, а не по времени вставки:
             // пачка уведомлений пишется одним запросом и получает ОДИН
@@ -177,9 +235,9 @@ impl NotificationRepo for PgNotifications {
         Ok(rows.into_iter().map(Notification::from).collect())
     }
 
-    async fn mark_notifications_read(&self, recipient: &str) -> ApiResult<()> {
+    async fn mark_notifications_read_for(&self, uid: &str, recipient: &str) -> ApiResult<()> {
         let mut conn = self.pool.get().await.map_err(internal)?;
-        diesel::update(notifications::table.filter(notifications::recipient.eq(recipient)))
+        diesel::update(inbox!(uid, recipient))
             .set(notifications::read.eq(true))
             .execute(&mut *conn)
             .await
@@ -187,24 +245,24 @@ impl NotificationRepo for PgNotifications {
         Ok(())
     }
 
-    async fn mark_notification_read(&self, id: Uuid, recipient: &str) -> ApiResult<()> {
+    async fn mark_notification_read_for(
+        &self,
+        id: Uuid,
+        uid: &str,
+        recipient: &str,
+    ) -> ApiResult<()> {
         let mut conn = self.pool.get().await.map_err(internal)?;
-        // Гейт владения — в WHERE: чужую строку не тронем (0 rows affected).
-        diesel::update(
-            notifications::table
-                .filter(notifications::id.eq(id))
-                .filter(notifications::recipient.eq(recipient)),
-        )
-        .set(notifications::read.eq(true))
-        .execute(&mut *conn)
-        .await
-        .map_err(internal)?;
+        diesel::update(inbox!(uid, recipient).filter(notifications::id.eq(id)))
+            .set(notifications::read.eq(true))
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?;
         Ok(())
     }
 
-    async fn clear_notifications(&self, recipient: &str) -> ApiResult<()> {
+    async fn clear_notifications_for(&self, uid: &str, recipient: &str) -> ApiResult<()> {
         let mut conn = self.pool.get().await.map_err(internal)?;
-        diesel::delete(notifications::table.filter(notifications::recipient.eq(recipient)))
+        diesel::delete(inbox!(uid, recipient))
             .execute(&mut *conn)
             .await
             .map_err(internal)?;
@@ -225,14 +283,49 @@ impl NotificationRepo for PgNotifications {
 /// Уведомления в памяти (демо и тесты).
 #[derive(Default)]
 pub struct MemNotifications {
-    rows: RwLock<Vec<Notification>>,
+    inbox: RwLock<MemInbox>,
     subs: RwLock<Vec<PushSubscription>>,
+}
+
+#[derive(Default)]
+struct MemInbox {
+    rows: Vec<(Option<String>, Notification)>,
+    deliveries: HashSet<(Uuid, String)>,
+}
+
+fn owned_by(row: &(Option<String>, Notification), uid: &str, recipient: &str) -> bool {
+    match row.0.as_deref() {
+        Some(owner) => owner == uid,
+        None => row.1.recipient == recipient,
+    }
 }
 
 #[async_trait]
 impl NotificationRepo for MemNotifications {
     async fn insert_notifications(&self, rows: Vec<Notification>) -> ApiResult<()> {
-        self.rows.write().unwrap().extend(rows);
+        self.inbox
+            .write()
+            .map_err(internal)?
+            .rows
+            .extend(rows.into_iter().map(|row| (None, row)));
+        Ok(())
+    }
+
+    async fn insert_once(
+        &self,
+        delivery_id: Uuid,
+        recipient_uid: &str,
+        notification: Notification,
+    ) -> ApiResult<()> {
+        let mut inbox = self.inbox.write().map_err(internal)?;
+        if inbox
+            .deliveries
+            .insert((delivery_id, recipient_uid.to_owned()))
+        {
+            inbox
+                .rows
+                .push((Some(recipient_uid.to_owned()), notification));
+        }
         Ok(())
     }
 
@@ -240,7 +333,7 @@ impl NotificationRepo for MemNotifications {
         Ok(self
             .subs
             .read()
-            .unwrap()
+            .map_err(internal)?
             .iter()
             .filter(|s| s.uid == uid)
             .cloned()
@@ -248,7 +341,7 @@ impl NotificationRepo for MemNotifications {
     }
 
     async fn save_push_subscription(&self, sub: PushSubscription) -> ApiResult<()> {
-        let mut g = self.subs.write().unwrap();
+        let mut g = self.subs.write().map_err(internal)?;
         g.retain(|s| s.endpoint != sub.endpoint);
         g.push(sub);
         Ok(())
@@ -257,50 +350,62 @@ impl NotificationRepo for MemNotifications {
     async fn delete_push_subscription(&self, endpoint: &str) -> ApiResult<()> {
         self.subs
             .write()
-            .unwrap()
+            .map_err(internal)?
             .retain(|s| s.endpoint != endpoint);
         Ok(())
     }
-    async fn list_notifications(&self, recipient: &str) -> ApiResult<Vec<Notification>> {
-        let g = self.rows.read().unwrap();
+
+    async fn list_notifications_for(
+        &self,
+        uid: &str,
+        recipient: &str,
+    ) -> ApiResult<Vec<Notification>> {
+        let g = self.inbox.read().map_err(internal)?;
         // Свежие сначала — по времени события. Добавленные позже идут раньше при
         // равном времени (обход с конца + устойчивая сортировка), как и в базе.
         let mut v: Vec<Notification> = g
+            .rows
             .iter()
             .rev()
-            .filter(|n| n.recipient == recipient)
-            .cloned()
+            .filter(|row| owned_by(row, uid, recipient))
+            .map(|(_, n)| n.clone())
             .collect();
         v.sort_by(|a, b| b.occurred_at.cmp(&a.occurred_at));
         Ok(v)
     }
-    async fn mark_notifications_read(&self, recipient: &str) -> ApiResult<()> {
-        for n in self.rows.write().unwrap().iter_mut() {
-            if n.recipient == recipient {
-                n.read = true;
+    async fn mark_notifications_read_for(&self, uid: &str, recipient: &str) -> ApiResult<()> {
+        for row in &mut self.inbox.write().map_err(internal)?.rows {
+            if owned_by(row, uid, recipient) {
+                row.1.read = true;
             }
         }
         Ok(())
     }
-    async fn mark_notification_read(&self, id: Uuid, recipient: &str) -> ApiResult<()> {
-        for n in self.rows.write().unwrap().iter_mut() {
-            if n.id == id && n.recipient == recipient {
-                n.read = true;
+    async fn mark_notification_read_for(
+        &self,
+        id: Uuid,
+        uid: &str,
+        recipient: &str,
+    ) -> ApiResult<()> {
+        for row in &mut self.inbox.write().map_err(internal)?.rows {
+            if row.1.id == id && owned_by(row, uid, recipient) {
+                row.1.read = true;
             }
         }
         Ok(())
     }
-    async fn clear_notifications(&self, recipient: &str) -> ApiResult<()> {
-        self.rows
+    async fn clear_notifications_for(&self, uid: &str, recipient: &str) -> ApiResult<()> {
+        self.inbox
             .write()
-            .unwrap()
-            .retain(|n| n.recipient != recipient);
+            .map_err(internal)?
+            .rows
+            .retain(|row| !owned_by(row, uid, recipient));
         Ok(())
     }
 
     async fn reassign_recipient(&self, from: &str, to: &str) -> ApiResult<u64> {
         let mut n = 0;
-        for row in self.rows.write().unwrap().iter_mut() {
+        for (_, row) in &mut self.inbox.write().map_err(internal)?.rows {
             if row.recipient == from {
                 row.recipient = to.to_string();
                 n += 1;
@@ -315,5 +420,82 @@ pub fn store(storage: &Storage) -> Arc<dyn NotificationRepo> {
     match storage {
         Storage::Postgres(pool) => Arc::new(PgNotifications { pool: pool.clone() }),
         Storage::Memory { .. } => Arc::new(MemNotifications::default()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn delivery_is_personal_and_retry_does_not_restore_cleared_notification() -> ApiResult<()>
+    {
+        let repo = MemNotifications::default();
+        let delivery = Uuid::new_v4();
+        let notification = |recipient: &str| Notification {
+            id: Uuid::new_v4(),
+            recipient: recipient.into(),
+            code: "test".into(),
+            object_id: Uuid::nil(),
+            message: "Test notification".into(),
+            occurred_at: "2026-12-14T00:00:00+00:00".into(),
+            read: false,
+            anchor: None,
+        };
+        let row = notification("old-login");
+        let id = row.id;
+        repo.insert_once(delivery, "first", row).await?;
+        repo.insert_once(delivery, "second", notification("other"))
+            .await?;
+        repo.insert_once(delivery, "first", notification("renamed"))
+            .await?;
+
+        let public = notification("old-login");
+        let public_id = public.id;
+        repo.insert_notifications(vec![public]).await?;
+        repo.mark_notification_read_for(id, "new-owner", "old-login")
+            .await?;
+        repo.mark_notifications_read_for("new-owner", "old-login")
+            .await?;
+        let rows = repo
+            .list_notifications_for("new-owner", "old-login")
+            .await?;
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.id, row.read))
+                .collect::<Vec<_>>(),
+            [(public_id, true)]
+        );
+        repo.clear_notifications_for("new-owner", "old-login")
+            .await?;
+        assert!(
+            repo.list_notifications_for("new-owner", "old-login")
+                .await?
+                .is_empty()
+        );
+        let rows = repo.list_notifications_for("first", "renamed").await?;
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.id, row.read))
+                .collect::<Vec<_>>(),
+            [(id, false)]
+        );
+        repo.clear_notifications_for("first", "renamed").await?;
+        repo.insert_once(delivery, "first", notification("renamed"))
+            .await?;
+        assert!(
+            repo.list_notifications_for("first", "renamed")
+                .await?
+                .is_empty()
+        );
+        let second = repo.list_notifications_for("second", "other").await?;
+        assert_eq!(
+            second
+                .iter()
+                .map(|row| row.recipient.as_str())
+                .collect::<Vec<_>>(),
+            ["other"]
+        );
+        Ok(())
     }
 }

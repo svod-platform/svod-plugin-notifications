@@ -51,4 +51,14 @@ CREATE INDEX idx_notifications_recipient ON notifications USING btree (recipient
 );
 CREATE INDEX IF NOT EXISTS idx_push_subscriptions_uid ON push_subscriptions USING btree (uid);",
     ),
+    Migration::new(
+        "2026-12-14-000000_notification_deliveries",
+        "ALTER TABLE notifications ADD COLUMN recipient_uid text;
+CREATE INDEX idx_notifications_recipient_uid ON notifications (recipient_uid) WHERE recipient_uid IS NOT NULL;
+CREATE TABLE notification_deliveries (
+    delivery_id uuid NOT NULL,
+    recipient_uid text NOT NULL,
+    PRIMARY KEY (delivery_id, recipient_uid)
+);",
+    ),
 ];
