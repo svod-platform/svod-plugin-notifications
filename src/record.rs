@@ -173,7 +173,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn исключённый_не_получает_писем_роли_но_получает_свои() {
+    fn excluded_user_receives_direct_email_but_not_role_email() {
         let mut ev = event(&["admin"], &[]);
         let ex = vec!["salekh".to_string()];
         assert!(
@@ -186,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn ссылка_на_объект_по_шаблону() {
+    fn object_link_uses_template() {
         let id = Uuid::from_u128(1);
         let t = Some("https://r.example/objects/{id}");
         assert_eq!(

@@ -404,7 +404,7 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
     /// Источник для подписи берётся из адреса подписки: подпись для Google
     /// нельзя предъявить Apple, поэтому в JWT идёт именно служба, а не путь.
     #[test]
-    fn источник_берётся_из_адреса_подписки() {
+    fn origin_comes_from_subscription_url() {
         assert_eq!(
             origin_of("https://fcm.googleapis.com/fcm/send/abc123"),
             Some("https://fcm.googleapis.com".into())
@@ -423,7 +423,7 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
     /// сделан openssl специально для теста, больше нигде не используется и
     /// ничего не защищает.
     #[test]
-    fn заголовок_vapid_подписывается_настоящим_ключом() {
+    fn vapid_header_is_signed_with_a_real_key() {
         let pem = TEST_PEM;
         let h = build_vapid(
             pem,
@@ -448,7 +448,7 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
     /// в однострочное поле, каждый раз выбирает между «сломать формат» и
     /// «мучиться с переносами».
     #[test]
-    fn ключ_принимается_в_любом_виде() {
+    fn accepts_multiline_escaped_and_base64_pem() {
         let pem = TEST_PEM.trim();
 
         // Как есть.
@@ -501,7 +501,7 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
 
     /// Негодный ключ не превращается в «отправлено»: подписи просто нет.
     #[test]
-    fn негодный_ключ_не_подписывает() {
+    fn invalid_key_cannot_sign_vapid_header() {
         assert!(
             build_vapid(
                 "не ключ",
@@ -517,7 +517,7 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
     /// Неподдерживаемый адрес подписки тоже не подписывается — иначе мы бы
     /// отправляли подпись неизвестно кому.
     #[test]
-    fn чужая_схема_адреса_не_подписывается() {
+    fn unsupported_url_scheme_prevents_signing() {
         assert!(build_vapid(TEST_PEM, "BJ12", "mailto:a@b.c", "http://insecure/x", 0).is_none());
     }
 
@@ -525,7 +525,7 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
     /// байт, первый — признак несжатой точки. Кривой ключ виден сразу, а не
     /// при первой отправке.
     #[test]
-    fn открытый_ключ_проверяется_по_форме() {
+    fn validates_public_key_format() {
         let good = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode({
             let mut v = vec![4u8];
             v.extend(std::iter::repeat_n(7u8, 64));
