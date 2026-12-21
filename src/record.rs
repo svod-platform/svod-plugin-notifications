@@ -1,14 +1,12 @@
-//! Материализация уведомлений по событиям жизненного цикла (`record`).
-//!
-//! HTTP-маршруты чтения (`/notifications*`) вынесены в плагин-крейт
-//! `svod-plugin-notifications`. Здесь остаётся кросс-каттинг-часть: раскрытие
-//! адресатов события и рассылка (in-app + email) — она завязана на справочник
-//! аккаунтов (`api::auth`), настройки и email, поэтому живёт в продукте.
+//! Сохраняет персональные уведомления и передаёт их подключённым каналам.
 use std::collections::BTreeSet;
 
 use uuid::Uuid;
 
-use crate::store::Notification;
+use crate::{
+    EmailNotificationsPlugin, WebPushNotificationsPlugin, store::Notification,
+    telegram::TelegramDelivery,
+};
 use svod_kernel::events::Event;
 
 /// Раскрытие адресатов события в логины получателей: роли → пользователи
@@ -31,43 +29,8 @@ async fn resolve_recipients(
     set.into_iter().collect()
 }
 
-/// Сохранить уведомления по адресатам события (best-effort: ошибка логируется,
-/// но не валит уже выполненное действие). Для широковещательных событий —
-/// без адресатов — ничего не пишет.
-/// Состояние приходит ПАРАМЕТРОМ: раньше оно доставалось из глобального
-/// `platform::current()` — плагин ходил в реестр служб мимо реестра, через
-/// статику процесса, и второе приложение в том же процессе получило бы чужие
-/// порты. Теперь ссылку захватывает регистрация в `Plugin::wire`.
-/// Вид работы: отправка одного письма.
-pub const EMAIL_JOB: &str = "notifications.email";
-
-/// Письмо в очереди. Настройки почты сюда НЕ кладём: они могут смениться, пока
-/// письмо ждёт, и брать их надо на момент отправки, а не постановки.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct Letter {
-    pub to: String,
-    pub subject: String,
-    pub body: String,
-    /// Письмо-карточка (HTML + текст). Письма, поставленные в очередь прежней
-    /// версией, его не содержат — они уходят текстом, как раньше.
-    #[serde(default)]
-    pub card: Option<svod_kernel::mailer::Letter>,
-}
-
-/// Слать ли письмо: исключённому из почты в настройках — только то, что
-/// адресовано ему лично (он автор), а не всей роли («новая версия на проверку»).
-fn wants_email(exclude: &[String], ev: &Event, recipient: &str) -> bool {
-    !exclude.iter().any(|x| x == recipient) || ev.audience_users.iter().any(|u| u == recipient)
-}
-
-/// Ссылка на объект события по шаблону из `NOTIFY_LINK_TEMPLATE`
-/// (`https://host/objects/{id}`): маршрут интерфейса знает продукт, не плагин.
-/// Без шаблона или без объекта ссылки нет.
-fn object_link(template: Option<&str>, id: Uuid) -> Option<String> {
-    let t = template?.trim();
-    (!t.is_empty() && !id.is_nil()).then(|| t.replace("{id}", &id.to_string()))
-}
-
+/// Сохраняет уведомления и отправляет их адресатам. События без адресатов
+/// не порождают уведомлений.
 pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) {
     let recipients = resolve_recipients(state, ev, actor_sub).await;
     if recipients.is_empty() {
@@ -110,98 +73,48 @@ pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) 
     live.anchor = ev.anchor;
     svod_kernel::events::publish(state, live);
 
-    // Push: пустое уведомление в браузер, чтобы оно дошло при закрытой вкладке.
-    // Best-effort и НЕ блокирует ответ: доставка не должна влиять на результат
-    // действия, ради которого уведомление возникло.
-    crate::push::notify_subscribers(state, &recipients).await;
-
-    // Email-канал (БД + env-переопределения). Отправка асинхронная — не блокирует
-    // ответ на действие; ошибки доставки логируются.
-    // Настройки берём из снимка в реестре: почте не нужно знать, кто и как их
-    // собирает, — только что они есть.
-    let settings = svod_kernel::settings_snapshot::current(state);
-    if settings.email_configured() {
-        let template = std::env::var("NOTIFY_LINK_TEMPLATE").ok();
-        let card = svod_kernel::mailer::Letter {
-            product: settings.org_name.clone(),
-            title: ev.message.clone(),
-            lead: if ev.actor.trim().is_empty() {
-                String::new()
-            } else {
-                format!("Автор действия: {}", ev.actor.trim())
-            },
-            action: object_link(template.as_deref(), ev.object_id)
-                .map(|url| ("Открыть в реестре".to_string(), url)),
-            footnote: "Письмо отправлено автоматически, отвечать на него не нужно. \
-                       Все уведомления собраны в разделе «Уведомления»."
-                .into(),
-        };
-        let subject = card.title.clone();
-        for recipient in recipients
-            .iter()
-            .filter(|r| wants_email(&settings.notify_email_exclude, ev, r))
-        {
-            // Адрес — из справочника людей платформы: он и объединяет источники
-            // (встроенные учётки, локальные пользователи, директория MDM).
-            let Some(addr) = svod_kernel::directory::email_of(state, recipient).await else {
-                continue;
-            };
-            let s = settings.clone();
-            // В очередь, а не в spawn. Раньше неудачная отправка превращалась в
-            // строчку журнала: человек не получил напоминание, и узнать об этом
-            // было неоткуда. Теперь письмо переживает перезапуск и получает
-            // повторы. Нет плагина очереди — отправляем сразу, как раньше.
-            let app = state.clone();
-            let letter = Letter {
-                to: addr.clone(),
-                subject: subject.clone(),
-                body: card.text(),
-                card: Some(card.clone()),
-            };
-            let payload = serde_json::to_vec(&letter).unwrap_or_default();
-            let card = card.clone();
-            svod_kernel::jobs::enqueue(state, EMAIL_JOB, payload, move || async move {
-                svod_kernel::mailer::send_letter(&app, &s, &addr, &card).await
-            })
-            .await;
-        }
+    if state.get::<WebPushNotificationsPlugin>().is_some() {
+        crate::push::notify_subscribers(state, &recipients).await;
+    }
+    if state.get::<EmailNotificationsPlugin>().is_some() {
+        crate::email::notify(state, ev, &recipients).await;
+    }
+    if let Some(telegram) = state.get::<TelegramDelivery>() {
+        telegram.notify(state, &ev.message, &recipients).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn исключённый_не_получает_писем_роли_но_получает_свои() {
-        let mut ev = event(&["admin"], &[]);
-        let ex = vec!["salekh".to_string()];
-        assert!(
-            !wants_email(&ex, &ev, "salekh"),
-            "письмо всем администраторам"
-        );
-        assert!(wants_email(&ex, &ev, "ivanov"));
-        ev.audience_users = vec!["salekh".into()];
-        assert!(wants_email(&ex, &ev, "salekh"), "письмо ему как автору");
-    }
-
-    #[test]
-    fn ссылка_на_объект_по_шаблону() {
-        let id = Uuid::from_u128(1);
-        let t = Some("https://r.example/objects/{id}");
-        assert_eq!(
-            object_link(t, id).as_deref(),
-            Some("https://r.example/objects/00000000-0000-0000-0000-000000000001")
-        );
-        assert_eq!(object_link(None, id), None);
-        assert_eq!(object_link(Some("  "), id), None);
-        assert_eq!(
-            object_link(t, Uuid::nil()),
-            None,
-            "у события без объекта ссылки нет"
-        );
-    }
-    use svod_kernel::directory::{Directory, DirectoryEntry};
+    use crate::{
+        NotificationsPlugin, TelegramNotificationsPlugin,
+        email::{EMAIL_JOB, Letter},
+        store::NotificationRepo,
+    };
+    use axum::{ServiceExt, body::Body, extract::Request, http::StatusCode, response::Response};
+    use diesel_async::AsyncPgConnection;
+    use std::{
+        collections::BTreeMap,
+        convert::Infallible,
+        sync::{Arc, Mutex, PoisonError},
+    };
+    use svod_kernel::{
+        AppState,
+        directory::{Directory, DirectoryEntry},
+        domain::settings::Settings,
+        error::{ApiResult, AppError},
+        events::{
+            EventBus, EventDefinition, EventModule, EventRouter, Notifier, NotifyFuture,
+            Publication,
+        },
+        jobs::{JobHandler, JobQueue},
+        mailer::Mailer,
+        platform::Platform,
+        plugin::PluginRegistry,
+        settings_snapshot::SettingsSnapshot,
+        storage::Storage,
+    };
 
     /// Справочник людей установки — за швом платформы; здесь подставляем свой.
     struct FakeDirectory(Vec<DirectoryEntry>);
@@ -276,5 +189,334 @@ mod tests {
                 .is_empty(),
             "широковещательное событие не порождает персональных уведомлений"
         );
+    }
+
+    #[derive(Default)]
+    struct CaptureBus {
+        notifier: Mutex<Option<Notifier>>,
+        published: Mutex<Vec<Event>>,
+    }
+
+    impl EventBus for CaptureBus {
+        fn router(&self) -> &dyn EventRouter {
+            self
+        }
+
+        fn publish(&self, event: Event) {
+            self.published
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(event);
+        }
+
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
+            tokio::sync::broadcast::channel(1).1
+        }
+
+        fn set_notifier(&self, notifier: Notifier) {
+            let previous = self
+                .notifier
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(notifier);
+            assert!(previous.is_none(), "диспетчер устанавливается один раз");
+        }
+
+        fn notify<'a>(&'a self, event: &'a Event, actor: &'a str) -> NotifyFuture<'a> {
+            let notifier = self.notifier.lock().unwrap_or_else(PoisonError::into_inner);
+            match notifier.as_ref() {
+                Some(notify) => notify(event, actor),
+                None => panic!("диспетчер не подключён"),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EventRouter for CaptureBus {
+        fn declare(&self, _: EventDefinition) {
+            unreachable!("this test bus handles only public events");
+        }
+
+        fn register(&self, _: Arc<dyn EventModule>) {
+            unreachable!("this test bus handles only public events");
+        }
+
+        fn definitions(&self, _: &AppState) -> Vec<EventDefinition> {
+            Vec::new()
+        }
+
+        async fn publish(&self, _: &AppState, _: Publication) -> ApiResult<(Uuid, bool)> {
+            Err(AppError::NotConfigured(
+                "this test bus handles only public events".into(),
+            ))
+        }
+    }
+
+    #[derive(Default)]
+    struct CaptureQueue {
+        pending: Mutex<Vec<(String, Vec<u8>)>>,
+        handlers: Mutex<BTreeMap<&'static str, JobHandler>>,
+    }
+
+    #[async_trait::async_trait]
+    impl JobQueue for CaptureQueue {
+        async fn enqueue(&self, kind: &str, payload: Vec<u8>) -> ApiResult<()> {
+            assert!(
+                self.handlers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains_key(kind)
+            );
+            self.pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((kind.into(), payload));
+            Ok(())
+        }
+
+        async fn enqueue_in_transaction(
+            &self,
+            _: &mut AsyncPgConnection,
+            _: &str,
+            _: Vec<u8>,
+        ) -> ApiResult<()> {
+            Err(AppError::NotConfigured(
+                "the capture queue does not support transactions".into(),
+            ))
+        }
+
+        fn wake_after_commit(&self) {}
+
+        fn register(&self, kind: &'static str, handler: JobHandler) {
+            let previous = self
+                .handlers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(kind, handler);
+            assert!(previous.is_none(), "повторная регистрация задания {kind}");
+        }
+    }
+
+    #[derive(Default)]
+    struct CaptureMailer {
+        sent: Mutex<Vec<(String, String, String, String)>>,
+    }
+
+    svod_kernel::port!(CaptureMailer, "CaptureMailer");
+
+    #[async_trait::async_trait]
+    impl Mailer for CaptureMailer {
+        async fn send(
+            &self,
+            settings: &Settings,
+            to: &str,
+            subject: &str,
+            body: &str,
+        ) -> anyhow::Result<()> {
+            self.sent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((
+                    settings.smtp_from.clone(),
+                    to.into(),
+                    subject.into(),
+                    body.into(),
+                ));
+            Ok(())
+        }
+    }
+
+    async fn setup(
+        registry: &PluginRegistry,
+    ) -> anyhow::Result<(AppState, Arc<CaptureBus>, Arc<CaptureQueue>)> {
+        let queue = Arc::new(CaptureQueue::default());
+        let bus = Arc::new(CaptureBus::default());
+        let mut platform = Platform::new();
+        platform.provide(Arc::new(Storage::Memory { seed_demo: false }));
+        platform.provide::<dyn EventBus>(bus.clone());
+        platform.provide::<dyn JobQueue>(queue.clone());
+        let mailer = Arc::new(CaptureMailer::default());
+        platform.provide::<dyn Mailer>(mailer.clone());
+        platform.provide(mailer);
+        platform.provide::<dyn Directory>(Arc::new(FakeDirectory(vec![person("alex", "admin")])));
+        platform.provide(Arc::new(SettingsSnapshot::new(Settings {
+            email_enabled: true,
+            smtp_host: "invalid.example".into(),
+            smtp_from: "svod@example.invalid".into(),
+            ..Settings::default()
+        })));
+        registry.provide_ports_all(&mut platform).await?;
+        let state = Arc::new(platform);
+        registry.wire_all(&state);
+        Ok((state, bus, queue))
+    }
+
+    #[tokio::test]
+    async fn core_stores_and_publishes_in_app_without_disabled_channels() -> anyhow::Result<()> {
+        let mut registry = PluginRegistry::new(["notifications-email".into()]);
+        registry.register(Box::new(NotificationsPlugin::core()));
+        registry.register(Box::new(EmailNotificationsPlugin));
+        let (state, bus, queue) = setup(&registry).await?;
+        let ev = event(&["admin"], &["alex", "actor"]);
+        bus.notify(&ev, "actor").await;
+
+        let repo = state.require::<dyn NotificationRepo>();
+        let rows = repo.list_notifications_for("alex", "alex").await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].code, ev.code);
+        assert!(
+            repo.list_notifications_for("actor", "actor")
+                .await?
+                .is_empty()
+        );
+        let live = bus.published.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].kind, "notification");
+        assert_eq!(live[0].audience_users, ["alex"]);
+        assert!(
+            queue
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+        assert!(
+            !queue
+                .handlers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(EMAIL_JOB)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn email_and_telegram_enqueue_only_their_own_recipients() -> anyhow::Result<()> {
+        let mut registry = PluginRegistry::new([]);
+        registry.register(Box::new(NotificationsPlugin::core()));
+        registry.register(Box::new(EmailNotificationsPlugin));
+        registry.register(Box::new(TelegramNotificationsPlugin::new(
+            "123:fake_secret",
+            BTreeMap::from([
+                ("alex".into(), 800),
+                ("actor".into(), 801),
+                ("stranger".into(), 802),
+            ]),
+        )?));
+        let (_state, bus, queue) = setup(&registry).await?;
+        let mut ev = event(&["admin"], &["alex", "actor", "unmapped"]);
+        ev.message = "Новая версия".into();
+        bus.notify(&ev, "actor").await;
+        bus.notify(&event(&[], &[]), "actor").await;
+        let queue = queue.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(queue.len(), 2);
+        let letter: Letter = serde_json::from_slice(&queue[0].1)?;
+        assert_eq!(queue[0].0, EMAIL_JOB);
+        assert_eq!(letter.to, "alex@hse.ru");
+        assert_eq!(letter.card.title, "Новая версия");
+        assert_eq!(queue[1].0, "notifications.telegram");
+        let telegram: serde_json::Value = serde_json::from_slice(&queue[1].1)?;
+        assert_eq!(
+            telegram,
+            serde_json::json!({"recipient":"alex", "chat_id":800, "text":"Новая версия"})
+        );
+        assert_eq!(
+            bus.published
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn email_job_requires_a_card_and_uses_current_settings() -> anyhow::Result<()> {
+        let mut registry = PluginRegistry::new([]);
+        registry.register(Box::new(NotificationsPlugin::core()));
+        registry.register(Box::new(EmailNotificationsPlugin));
+        let (state, bus, queue) = setup(&registry).await?;
+        let mut ev = event(&[], &["alex"]);
+        ev.message = "Новая версия".into();
+        bus.notify(&ev, "").await;
+        let (_, payload) = queue
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("письмо не поставлено в очередь"))?;
+        let handler = queue
+            .handlers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(EMAIL_JOB)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("не подключена обработка писем"))?;
+        let snapshot = state.require::<SettingsSnapshot>();
+        let mut settings = snapshot.get();
+        settings.smtp_from = "new-address@example.invalid".into();
+        snapshot.set(settings);
+        assert!(
+            handler(br#"{"to":"alex@example.invalid","subject":"title","body":"text"}"#.to_vec())
+                .await
+                .is_err()
+        );
+        handler(payload).await?;
+        let mailer = state.require::<CaptureMailer>();
+        let sent = mailer.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "new-address@example.invalid");
+        assert_eq!(sent[0].1, "alex@hse.ru");
+        assert_eq!(sent[0].2, "Новая версия");
+        assert!(sent[0].3.contains("Автор действия: actor"));
+        Ok(())
+    }
+
+    async fn get_status(
+        mut router: impl ServiceExt<Request, Response = Response, Error = Infallible>,
+        path: &str,
+    ) -> anyhow::Result<StatusCode> {
+        let request = axum::http::Request::builder()
+            .uri(path)
+            .body(Body::empty())?;
+        Ok(router.call(request).await?.status())
+    }
+
+    #[tokio::test]
+    async fn push_http_and_openapi_follow_plugin_selection() -> anyhow::Result<()> {
+        for (enable_push, disabled, expected) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let mut registry =
+                PluginRegistry::new(disabled.then_some("notifications-web-push".into()));
+            registry.register(Box::new(NotificationsPlugin::core()));
+            if enable_push {
+                registry.register(Box::new(WebPushNotificationsPlugin));
+            }
+            let api = registry.enabled_openapi();
+            assert!(api.paths.paths.contains_key("/api/v1/notifications"));
+            for path in ["key", "devices", "subscribe", "unsubscribe"] {
+                assert_eq!(
+                    api.paths
+                        .paths
+                        .contains_key(&format!("/api/v1/push/{path}")),
+                    expected
+                );
+            }
+            let router = registry
+                .router()
+                .with_state::<()>(Arc::new(Platform::new()));
+            assert_eq!(
+                get_status(router, "/push/key").await?,
+                if expected {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            );
+        }
+        Ok(())
     }
 }

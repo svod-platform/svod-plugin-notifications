@@ -1,15 +1,16 @@
-//! Плагин «Уведомления» — эталонный физический плагин-крейт платформы.
-//!
-//! Вносит HTTP-маршруты in-app уведомлений (`/notifications*`) и пункт навигации.
-//! Материализация уведомлений по событиям жизненного цикла (`record`) живёт в
-//! продукте (`api::handlers::notifications`) — она кросс-каттинг (email/адресаты,
-//! завязана на auth/настройки/email), а плагин отвечает за чтение/маршруты/тумблер.
+//! Персональные уведомления в приложении и подключаемые каналы доставки.
+mod email;
 pub mod openapi;
 pub mod pg;
 pub mod push;
 pub mod record;
 mod schema_sql;
 pub mod store;
+mod telegram;
+
+pub use email::EmailNotificationsPlugin;
+pub use push::WebPushNotificationsPlugin;
+pub use telegram::TelegramNotificationsPlugin;
 
 use axum::{Json, extract::State, http::StatusCode, routing::get};
 use svod_kernel::platform::Port;
@@ -35,7 +36,7 @@ impl FromRef<AppState> for NotificationsCtx {
     }
 }
 use svod_kernel::error::{ApiResult, AppError};
-use svod_kernel::plugin::{NavContribution, Plugin, PluginManifest};
+use svod_kernel::plugin::{NavContribution, Plugin, PluginDep, PluginManifest};
 use svod_kernel::session::CurrentUser;
 use svod_kernel::storage::Storage;
 
@@ -51,7 +52,11 @@ pub async fn list_notifications(
     if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    Ok(Json(cx.repo.list_notifications(&user.sub).await?))
+    Ok(Json(
+        cx.repo
+            .list_notifications_for(user.uid(), &user.sub)
+            .await?,
+    ))
 }
 
 #[utoipa::path(
@@ -66,7 +71,9 @@ pub async fn read_notifications(
     if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    cx.repo.mark_notifications_read(&user.sub).await?;
+    cx.repo
+        .mark_notifications_read_for(user.uid(), &user.sub)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -84,7 +91,9 @@ pub async fn read_notification(
     if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    cx.repo.mark_notification_read(id, &user.sub).await?;
+    cx.repo
+        .mark_notification_read_for(id, user.uid(), &user.sub)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -100,12 +109,51 @@ pub async fn clear_notifications(
     if user.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    cx.repo.clear_notifications(&user.sub).await?;
+    cx.repo
+        .clear_notifications_for(user.uid(), &user.sub)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Плагин уведомлений.
-pub struct NotificationsPlugin;
+/// Плагин уведомлений. Каналы доставки выбирает продукт.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct NotificationsPlugin {}
+
+impl NotificationsPlugin {
+    /// Уведомления в приложении без внешних каналов доставки.
+    pub const fn core() -> Self {
+        Self {}
+    }
+}
+
+fn channel_manifest(
+    id: &'static str,
+    name: &'static str,
+    provides: &'static [&'static str],
+) -> PluginManifest {
+    const NOTIFICATIONS: PluginDep = PluginDep {
+        id: "notifications",
+        version: "0.4",
+    };
+    PluginManifest {
+        id,
+        name,
+        version: env!("CARGO_PKG_VERSION"),
+        kernel: "0.4",
+        deps: &[NOTIFICATIONS],
+        default_enabled: true,
+        requires: &[<dyn NotificationRepo as Port>::NAME],
+        provides,
+        features: &[],
+    }
+}
+
+fn http_client() -> reqwest::ClientBuilder {
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .flat_map(|cert| reqwest::Certificate::from_der(cert));
+    reqwest::Client::builder().tls_certs_only(roots)
+}
 
 /// Закрываем шов ядра «перенос авторства»: когда логин человека меняется
 /// (переименование в админке или примирение по почте при первом входе через
@@ -132,8 +180,8 @@ impl Plugin for NotificationsPlugin {
             name: "Уведомления",
             deps: &[],
             default_enabled: true,
-            requires: &[Storage::NAME, <dyn store::NotificationRepo as Port>::NAME],
-            provides: &[],
+            requires: &[Storage::NAME],
+            provides: &[<dyn NotificationRepo as Port>::NAME],
             features: &[],
         }
     }
@@ -158,45 +206,17 @@ impl Plugin for NotificationsPlugin {
     }
 
     fn wire(&self, platform: &AppState) {
-        // Кто исполняет отложенные письма. Регистрируем здесь, а не в
-        // provide_ports: там реестр служб ещё собирается, а обработчику нужен
-        // готовый — он через него берёт почтовый канал и настройки НА МОМЕНТ
-        // отправки, а не на момент постановки в очередь.
-        if let Some(q) = platform.get::<dyn svod_kernel::jobs::JobQueue>() {
-            let app = platform.clone();
-            q.register(
-                record::EMAIL_JOB,
-                std::sync::Arc::new(move |payload: Vec<u8>| {
-                    let app = app.clone();
-                    Box::pin(async move {
-                        let l: record::Letter = serde_json::from_slice(&payload)?;
-                        let settings = svod_kernel::settings_snapshot::current(&app);
-                        match &l.card {
-                            Some(card) => {
-                                svod_kernel::mailer::send_letter(&app, &settings, &l.to, card).await
-                            }
-                            None => {
-                                svod_kernel::mailer::send(
-                                    &app, &settings, &l.to, &l.subject, &l.body,
-                                )
-                                .await
-                            }
-                        }
-                    })
-                }),
-            );
-        }
-
-        // Превращение события в персональные уведомления — дело этого плагина.
-        // Состояние захватываем здесь: так плагин не обращается к глобальной
-        // статике процесса и работает со СВОИМ реестром служб.
         let Some(bus) = platform.get::<dyn svod_kernel::events::EventBus>() else {
             return;
         };
-        let state = platform.clone();
+        let state = Arc::downgrade(platform);
         bus.set_notifier(Box::new(move |ev, actor| {
-            let state = state.clone();
-            Box::pin(async move { crate::record::record(&state, ev, actor).await })
+            let state = state.upgrade();
+            Box::pin(async move {
+                if let Some(state) = state {
+                    record::record(&state, ev, actor).await;
+                }
+            })
         }));
     }
 
@@ -219,12 +239,6 @@ impl Plugin for NotificationsPlugin {
                 "/notifications/{id}/read",
                 axum::routing::post(read_notification),
             )
-            // Web Push: ключ для подписки и сама подписка. Ключ отдаём и гостю —
-            // он публичный по назначению, а подписка уже требует входа.
-            .route("/push/key", get(push::key))
-            .route("/push/devices", get(push::devices))
-            .route("/push/subscribe", axum::routing::post(push::subscribe))
-            .route("/push/unsubscribe", axum::routing::post(push::unsubscribe))
     }
 
     fn nav(&self) -> Vec<NavContribution> {

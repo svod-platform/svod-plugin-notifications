@@ -49,6 +49,15 @@ pub trait NotificationRepo: Send + Sync {
     /// Сохранить уведомления (по одному на получателя). Best-effort на стороне вызова.
     async fn insert_notifications(&self, rows: Vec<Notification>) -> ApiResult<()>;
 
+    /// Atomically store a private notice and deduplicate by (delivery ID, stable UID).
+    /// Clearing the inbox must not release the deduplication key.
+    async fn insert_once(
+        &self,
+        delivery_id: Uuid,
+        recipient_uid: &str,
+        notification: Notification,
+    ) -> ApiResult<()>;
+
     /// Подписки человека на push (может быть несколько: телефон, ноутбук).
     async fn list_push_subscriptions(&self, uid: &str) -> ApiResult<Vec<PushSubscription>>;
     /// Сохранить подписку. Повтор по тому же адресу — обновление, а не дубль:
@@ -56,15 +65,20 @@ pub trait NotificationRepo: Send + Sync {
     async fn save_push_subscription(&self, sub: PushSubscription) -> ApiResult<()>;
     /// Убрать подписку: человек отписался или служба ответила «её больше нет».
     async fn delete_push_subscription(&self, endpoint: &str) -> ApiResult<()>;
-    /// Уведомления получателя — свежие сначала.
-    async fn list_notifications(&self, recipient: &str) -> ApiResult<Vec<Notification>>;
-    /// Пометить все уведомления получателя прочитанными.
-    async fn mark_notifications_read(&self, recipient: &str) -> ApiResult<()>;
-    /// Пометить одно уведомление прочитанным. `recipient` — гейт владения:
-    /// пометить можно только своё. No-op, если запись не найдена/чужая.
-    async fn mark_notification_read(&self, id: Uuid, recipient: &str) -> ApiResult<()>;
-    /// Удалить все уведомления получателя.
-    async fn clear_notifications(&self, recipient: &str) -> ApiResult<()>;
+    /// Freshest first. Private notices match the stable UID; only public-event notices match the login.
+    async fn list_notifications_for(
+        &self,
+        uid: &str,
+        recipient: &str,
+    ) -> ApiResult<Vec<Notification>>;
+    async fn mark_notifications_read_for(&self, uid: &str, recipient: &str) -> ApiResult<()>;
+    async fn mark_notification_read_for(
+        &self,
+        id: Uuid,
+        uid: &str,
+        recipient: &str,
+    ) -> ApiResult<()>;
+    async fn clear_notifications_for(&self, uid: &str, recipient: &str) -> ApiResult<()>;
     /// Переписать получателя: логин человека сменился (переименование в админке
     /// или примирение при первом входе через ЕЛК), и уже накопленные уведомления
     /// должны поехать за ним — иначе они молча пропадают из его колокольчика.

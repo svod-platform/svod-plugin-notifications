@@ -42,14 +42,58 @@
 //! Первая команда даёт закрытый ключ (VAPID_PRIVATE_KEY, целиком в PEM), вторая
 //! — открытый в том виде, в каком его ждёт браузер (VAPID_PUBLIC_KEY).
 //! Закрытый ключ в репозиторий не кладётся и агентом не вводится.
-use axum::{Json, extract::State, http::StatusCode};
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use svod_kernel::error::{ApiResult, AppError};
 use svod_kernel::session::CurrentUser;
+use svod_kernel::{
+    AppState,
+    error::{ApiResult, AppError},
+    platform::{Platform, Port},
+    plugin::{Plugin, PluginManifest},
+};
 
 use crate::NotificationsCtx;
 use crate::store::PushSubscription;
+
+/// Доставка в браузер и HTTP-методы управления подписками.
+pub struct WebPushNotificationsPlugin;
+svod_kernel::port!(WebPushNotificationsPlugin, "WebPushNotifications");
+
+#[async_trait::async_trait]
+impl Plugin for WebPushNotificationsPlugin {
+    fn manifest(&self) -> PluginManifest {
+        crate::channel_manifest(
+            "notifications-web-push",
+            "Уведомления Web Push",
+            &[Self::NAME],
+        )
+    }
+
+    async fn provide_ports(&self, platform: &mut Platform) -> anyhow::Result<()> {
+        platform.provide(Arc::new(Self));
+        Ok(())
+    }
+
+    fn routes(&self) -> Router<AppState> {
+        Router::new()
+            .route("/push/key", get(key))
+            .route("/push/devices", get(devices))
+            .route("/push/subscribe", post(subscribe))
+            .route("/push/unsubscribe", post(unsubscribe))
+    }
+
+    fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
+        Some(<crate::openapi::WebPushApi as utoipa::OpenApi>::openapi())
+    }
+}
 
 /// Открытый ключ — его браузер подмешивает в подписку.
 fn public_key() -> Option<String> {
@@ -164,10 +208,13 @@ pub(crate) async fn notify_subscribers(state: &svod_kernel::AppState, recipients
     let Some(repo) = state.get::<dyn crate::store::NotificationRepo>() else {
         return;
     };
-    let client = reqwest::Client::builder()
-        .tls_certs_only(builtin_roots())
-        .build()
-        .expect("reqwest client");
+    let client = match crate::http_client().build() {
+        Ok(client) => client,
+        Err(e) => {
+            tracing::warn!("не удалось создать HTTP-клиент для Web Push: {e}");
+            return;
+        }
+    };
     // Считаем отправленное: без этого «push не пришёл» неотличимо от «push не
     // отправляли». Первая же проверка на живых людях уткнулась ровно в это.
     let mut sent = 0usize;
@@ -381,14 +428,6 @@ pub(crate) fn key_looks_valid(k: &str) -> bool {
     }
 }
 
-/// Встроенные корни Mozilla (`webpki-root-certs`): не зависим от того, положены ли
-/// в контейнер системные сертификаты. DER для rustls не разбирается — ошибок нет.
-fn builtin_roots() -> impl Iterator<Item = reqwest::Certificate> {
-    webpki_root_certs::TLS_SERVER_ROOT_CERTS
-        .iter()
-        .flat_map(|c| reqwest::Certificate::from_der(c))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,7 +443,7 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
     /// Источник для подписи берётся из адреса подписки: подпись для Google
     /// нельзя предъявить Apple, поэтому в JWT идёт именно служба, а не путь.
     #[test]
-    fn источник_берётся_из_адреса_подписки() {
+    fn origin_comes_from_subscription_url() {
         assert_eq!(
             origin_of("https://fcm.googleapis.com/fcm/send/abc123"),
             Some("https://fcm.googleapis.com".into())
@@ -423,7 +462,8 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
     /// сделан openssl специально для теста, больше нигде не используется и
     /// ничего не защищает.
     #[test]
-    fn заголовок_vapid_подписывается_настоящим_ключом() {
+    fn vapid_header_is_signed_with_a_real_key() -> anyhow::Result<()> {
+        use anyhow::Context;
         let pem = TEST_PEM;
         let h = build_vapid(
             pem,
@@ -432,15 +472,15 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
             "https://fcm.googleapis.com/fcm/send/x",
             1_000_000,
         )
-        .expect("подпись получилась");
+        .context("подпись не получилась")?;
         assert!(h.starts_with("vapid t="), "{h}");
         assert!(h.contains(", k=BJ12"), "открытый ключ в заголовке: {h}");
-        let jwt = h
+        let (jwt, _) = h
             .trim_start_matches("vapid t=")
-            .split(", k=")
-            .next()
-            .unwrap();
+            .split_once(", k=")
+            .context("нет разделителя токена и ключа")?;
         assert_eq!(jwt.split('.').count(), 3, "JWT из трёх частей: {jwt}");
+        Ok(())
     }
 
     /// Ключ принимается в трёх видах: многострочный PEM, одна строка с
@@ -448,7 +488,7 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
     /// в однострочное поле, каждый раз выбирает между «сломать формат» и
     /// «мучиться с переносами».
     #[test]
-    fn ключ_принимается_в_любом_виде() {
+    fn accepts_multiline_escaped_and_base64_pem() {
         let pem = TEST_PEM.trim();
 
         // Как есть.
@@ -501,7 +541,7 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
 
     /// Негодный ключ не превращается в «отправлено»: подписи просто нет.
     #[test]
-    fn негодный_ключ_не_подписывает() {
+    fn invalid_key_cannot_sign_vapid_header() {
         assert!(
             build_vapid(
                 "не ключ",
@@ -517,7 +557,7 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
     /// Неподдерживаемый адрес подписки тоже не подписывается — иначе мы бы
     /// отправляли подпись неизвестно кому.
     #[test]
-    fn чужая_схема_адреса_не_подписывается() {
+    fn unsupported_url_scheme_prevents_signing() {
         assert!(build_vapid(TEST_PEM, "BJ12", "mailto:a@b.c", "http://insecure/x", 0).is_none());
     }
 
@@ -525,7 +565,7 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
     /// байт, первый — признак несжатой точки. Кривой ключ виден сразу, а не
     /// при первой отправке.
     #[test]
-    fn открытый_ключ_проверяется_по_форме() {
+    fn validates_public_key_format() {
         let good = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode({
             let mut v = vec![4u8];
             v.extend(std::iter::repeat_n(7u8, 64));

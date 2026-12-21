@@ -20,3 +20,20 @@ use utoipa::OpenApi;
     components(schemas(crate::store::Notification,))
 )]
 pub struct PluginApi;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        crate::push::key,
+        crate::push::devices,
+        crate::push::subscribe,
+        crate::push::unsubscribe
+    ),
+    components(schemas(
+        crate::push::PushKey,
+        crate::push::DeviceView,
+        crate::push::SubscribeRequest,
+        crate::push::UnsubscribeRequest,
+    ))
+)]
+pub(crate) struct WebPushApi;
