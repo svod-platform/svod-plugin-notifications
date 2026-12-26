@@ -1,8 +1,6 @@
-//! Доменные типы и порт хранилища уведомлений.
+//! Domain types and the notification storage port.
 //!
-//! Переехали из ядра (фаза 6, шаг 3): ядро — это словарь и загрузчик, доменные
-//! типы и порты принадлежат тому, кто их определяет. Реализацию порта
-//! регистрирует хост в реестре служб (`Platform`), плагин достаёт её по типу.
+//! The module gets the port implementation by type from the service registry (`Platform`).
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -11,13 +9,13 @@ use uuid::Uuid;
 
 use svod_kernel::error::ApiResult;
 
-/// Уведомление пользователя (история in-app колокольчика).
-/// Материализуется по адресатам события жизненного цикла — одна строка на получателя.
+/// A user notification (in-app bell history). Materialized from lifecycle event recipients—one row
+/// per recipient.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Notification {
     pub id: Uuid,
-    /// Логин получателя — наружу не отдаётся (выборка уже по нему).
+    /// Recipient login—not returned externally (queries are already filtered by it).
     #[serde(skip)]
     pub recipient: String,
     pub code: String,
@@ -25,45 +23,47 @@ pub struct Notification {
     pub message: String,
     pub occurred_at: String,
     pub read: bool,
-    /// Место внутри объекта: сообщение форума, запись обсуждения. Пусто —
-    /// уведомление про объект целиком.
+    /// Location within an object: a forum message, a discussion entry. Empty means the notification
+    /// is about the entire object.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub anchor: Option<Uuid>,
 }
 
-/// Подписка браузера на push. Ключ — адрес, выданный push-службой.
+/// Browser push subscription. The key is the address provided by the push service.
 #[derive(Debug, Clone)]
 pub struct PushSubscription {
     pub endpoint: String,
-    /// Логин получателя (тот же ключ, что у уведомлений).
+    /// Recipient login (the same key used by notifications).
     pub uid: String,
-    /// Ключи шифрования тела. Сейчас не используются — шлём пустой push, — но
-    /// хранятся: без них нельзя будет начать слать текст, не переподписав всех.
+    /// Payload encryption keys. Not currently used—we send an empty push—but stored so we can start
+    /// sending text without requiring everyone to resubscribe.
     pub p256dh: String,
     pub auth: String,
 }
 
-/// Суб-порт: in-app уведомления (порт плагина `notifications`).
+/// Sub-port: in-app notifications (the `notifications` plugin port).
 #[async_trait]
 pub trait NotificationRepo: Send + Sync {
-    /// Сохранить уведомления (по одному на получателя). Best-effort на стороне вызова.
+    /// Persist notifications (one per recipient). Best-effort at the call site.
     async fn insert_notifications(&self, rows: Vec<Notification>) -> ApiResult<()>;
 
-    /// Atomically store a private notice and deduplicate by (delivery ID, stable UID).
-    /// Clearing the inbox must not release the deduplication key.
+    /// Atomically store a private notice and return whether it was inserted.
+    /// The (delivery ID, stable UID) key survives clearing the inbox.
     async fn insert_once(
         &self,
         delivery_id: Uuid,
         recipient_uid: &str,
         notification: Notification,
-    ) -> ApiResult<()>;
+    ) -> ApiResult<bool>;
 
-    /// Подписки человека на push (может быть несколько: телефон, ноутбук).
+    /// A person's push subscriptions (may be several: phone, laptop).
     async fn list_push_subscriptions(&self, uid: &str) -> ApiResult<Vec<PushSubscription>>;
-    /// Сохранить подписку. Повтор по тому же адресу — обновление, а не дубль:
-    /// браузер присылает один и тот же адрес при каждом заходе.
+    /// Save a subscription. Repeated calls with the same address update it rather than create a
+    /// duplicate: the browser sends the same address on every visit.
     async fn save_push_subscription(&self, sub: PushSubscription) -> ApiResult<()>;
-    /// Убрать подписку: человек отписался или служба ответила «её больше нет».
+    /// Remove a subscription: the person unsubscribed or the service replied that it no longer
+    /// exists.
     async fn delete_push_subscription(&self, endpoint: &str) -> ApiResult<()>;
     /// Freshest first. Private notices match the stable UID; only public-event notices match the login.
     async fn list_notifications_for(
@@ -79,10 +79,8 @@ pub trait NotificationRepo: Send + Sync {
         recipient: &str,
     ) -> ApiResult<()>;
     async fn clear_notifications_for(&self, uid: &str, recipient: &str) -> ApiResult<()>;
-    /// Переписать получателя: логин человека сменился (переименование в админке
-    /// или примирение при первом входе через ЕЛК), и уже накопленные уведомления
-    /// должны поехать за ним — иначе они молча пропадают из его колокольчика.
-    /// Возвращает число перенесённых записей.
+    /// Move notifications when a login changes, including on the first OIDC login. Returns the
+    /// number of records moved.
     async fn reassign_recipient(&self, from: &str, to: &str) -> ApiResult<u64>;
 }
 

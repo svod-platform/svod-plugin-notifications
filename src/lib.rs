@@ -1,16 +1,26 @@
-//! Персональные уведомления в приложении и подключаемые каналы доставки.
+//! Personal in-app notifications and pluggable delivery channels.
 mod email;
 pub mod openapi;
 pub mod pg;
+#[cfg(feature = "static-channels")]
 pub mod push;
 pub mod record;
 mod schema_sql;
 pub mod store;
+#[cfg(feature = "static-channels")]
 mod telegram;
 
 pub use email::EmailNotificationsPlugin;
+#[cfg(feature = "static-channels")]
 pub use push::WebPushNotificationsPlugin;
+#[cfg(feature = "static-channels")]
 pub use telegram::TelegramNotificationsPlugin;
+
+#[async_trait::async_trait]
+pub trait DeliveryChannels: Send + Sync {
+    async fn notify(&self, state: &AppState, recipients: &[String], message: &str);
+}
+svod_kernel::port!(dyn DeliveryChannels, "NotificationDeliveryChannels");
 
 use axum::{Json, extract::State, http::StatusCode, routing::get};
 use svod_kernel::platform::Port;
@@ -21,8 +31,8 @@ use svod_kernel::AppState;
 
 use crate::store::{Notification, NotificationRepo};
 
-/// Контекст плагина: только СВОЙ порт, а не «всё хранилище».
-/// Собирается один раз из реестра служб; хендлеры получают его через `FromRef`.
+/// Plugin context: only its OWN port, not “the whole storage.” Built once from the service
+/// registry; handlers receive it through `FromRef`.
 #[derive(Clone)]
 pub struct NotificationsCtx {
     pub repo: Arc<dyn NotificationRepo>,
@@ -42,7 +52,7 @@ use svod_kernel::storage::Storage;
 
 #[utoipa::path(
     get, path = "/api/v1/notifications", tag = "notifications",
-    description = "Уведомления текущего пользователя.",
+    description = "Notifications for the current user.",
     responses((status = 200, body = [Notification]), (status = 401))
 )]
 pub async fn list_notifications(
@@ -61,7 +71,7 @@ pub async fn list_notifications(
 
 #[utoipa::path(
     post, path = "/api/v1/notifications/read", tag = "notifications",
-    description = "Отметить уведомления прочитанными.",
+    description = "Mark notifications as read.",
     responses((status = 204), (status = 401))
 )]
 pub async fn read_notifications(
@@ -79,9 +89,9 @@ pub async fn read_notifications(
 
 #[utoipa::path(
     post, path = "/api/v1/notifications/{id}/read", tag = "notifications",
-    description = "Отметить одно уведомление прочитанным.",
+    description = "Mark one notification as read.",
     params(("id" = uuid::Uuid, Path,)),
-    responses((status = 204), (status = 401))
+    responses((status = 204), (status = 400, description = "Invalid UUID", body = String, content_type = "text/plain"), (status = 401))
 )]
 pub async fn read_notification(
     State(cx): State<NotificationsCtx>,
@@ -99,7 +109,7 @@ pub async fn read_notification(
 
 #[utoipa::path(
     delete, path = "/api/v1/notifications", tag = "notifications",
-    description = "Очистить уведомления.",
+    description = "Clear notifications.",
     responses((status = 204), (status = 401))
 )]
 pub async fn clear_notifications(
@@ -115,12 +125,12 @@ pub async fn clear_notifications(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Плагин уведомлений. Каналы доставки выбирает продукт.
+/// Notifications plugin. The product chooses the delivery channels.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct NotificationsPlugin {}
 
 impl NotificationsPlugin {
-    /// Уведомления в приложении без внешних каналов доставки.
+    /// In-app notifications without external delivery channels.
     pub const fn core() -> Self {
         Self {}
     }
@@ -148,6 +158,7 @@ fn channel_manifest(
     }
 }
 
+#[cfg(feature = "static-channels")]
 fn http_client() -> reqwest::ClientBuilder {
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()
@@ -155,12 +166,10 @@ fn http_client() -> reqwest::ClientBuilder {
     reqwest::Client::builder().tls_certs_only(roots)
 }
 
-/// Закрываем шов ядра «перенос авторства»: когда логин человека меняется
-/// (переименование в админке или примирение по почте при первом входе через
-/// ЕЛК), его уже накопленные уведомления должны поехать за ним.
+/// When the login changes, move accumulated notifications to the new address.
 ///
-/// Уведомления адресуются ЛОГИНОМ, а не стабильным uid, — поэтому смена логина
-/// без переноса тихо прятала их из колокольчика владельца.
+/// Notifications are addressed by LOGIN, not stable uid, so changing a login without moving
+/// notifications silently hid them from their owner's bell.
 struct NotificationAuthorship(std::sync::Arc<dyn store::NotificationRepo>);
 
 #[async_trait::async_trait]
@@ -177,7 +186,7 @@ impl Plugin for NotificationsPlugin {
             id: "notifications",
             version: env!("CARGO_PKG_VERSION"),
             kernel: "0.4",
-            name: "Уведомления",
+            name: "Notifications",
             deps: &[],
             default_enabled: true,
             requires: &[Storage::NAME],
@@ -186,7 +195,7 @@ impl Plugin for NotificationsPlugin {
         }
     }
 
-    /// Своя таблица уведомлений — своя реализация порта.
+    /// Its own notifications table means its own port implementation.
     async fn provide_ports(
         &self,
         platform: &mut svod_kernel::platform::Platform,
@@ -194,7 +203,7 @@ impl Plugin for NotificationsPlugin {
         let storage = platform.require::<Storage>();
         let repo = pg::store(&storage);
         platform.provide::<dyn store::NotificationRepo>(repo.clone());
-        // Переезд уведомлений при смене логина — часть владения этими данными.
+        // Moving notifications when the login changes is part of owning this data.
         platform.provide::<dyn svod_kernel::authorship::Authorship>(std::sync::Arc::new(
             NotificationAuthorship(repo),
         ));
@@ -220,7 +229,7 @@ impl Plugin for NotificationsPlugin {
         }));
     }
 
-    /// Свои таблицы плагин привозит с собой.
+    /// The plugin brings its own tables.
     fn migrations(&self) -> &'static [svod_kernel::migrations::Migration] {
         schema_sql::MIGRATIONS
     }

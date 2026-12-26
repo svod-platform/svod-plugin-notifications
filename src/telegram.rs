@@ -1,4 +1,4 @@
-//! Доставка уведомлений в явно привязанные чаты через Telegram Bot API.
+//! Deliver notifications to explicitly linked chats via the Telegram Bot API.
 use std::{
     collections::BTreeMap,
     sync::{Arc, LazyLock},
@@ -16,7 +16,7 @@ use svod_kernel::{
 
 const TELEGRAM_JOB: &str = "notifications.telegram";
 
-/// Доставка в Telegram. Соответствие логинов и чатов задаёт продукт.
+/// Telegram delivery. The product defines the mapping between logins and chats.
 pub struct TelegramNotificationsPlugin(Arc<TelegramDelivery>);
 
 impl TelegramNotificationsPlugin {
@@ -27,10 +27,10 @@ impl TelegramNotificationsPlugin {
                 && chat_ids
                     .iter()
                     .all(|(user, id)| !user.trim().is_empty() && *id != 0),
-            "Telegram требует непустое соответствие логинов и ненулевых chat ID"
+            "Telegram requires a non-empty login mapping and non-zero chat IDs"
         );
         Ok(Self(Arc::new(TelegramDelivery {
-            // Хост выбирает криптопровайдер TLS при запуске, после сборки плагинов.
+            // The host selects the TLS crypto provider at startup, after building plugins.
             client: LazyLock::new(build_client),
             endpoint,
             chat_ids,
@@ -43,7 +43,7 @@ impl Plugin for TelegramNotificationsPlugin {
     fn manifest(&self) -> PluginManifest {
         crate::channel_manifest(
             "notifications-telegram",
-            "Уведомления в Telegram",
+            "Telegram notifications",
             &[TelegramDelivery::NAME],
         )
     }
@@ -115,41 +115,41 @@ impl TelegramDelivery {
                 Ok(payload) => {
                     jobs::enqueue(state, TELEGRAM_JOB, payload, || self.deliver(&job)).await
                 }
-                Err(_) => tracing::warn!("не удалось подготовить уведомление для Telegram"),
+                Err(_) => tracing::warn!("failed to prepare Telegram notification"),
             }
         }
     }
 
     async fn deliver(&self, job: &TelegramJob) -> anyhow::Result<()> {
-        // После перепривязки чата старое задание не должно уйти ни в один из чатов.
+        // After a chat is relinked, the old job must not be sent to either chat.
         if self.chat_ids.get(&job.recipient) != Some(&job.chat_id) {
             return Ok(());
         }
         let client = self
             .client
             .as_ref()
-            .map_err(|_| anyhow::anyhow!("не удалось создать HTTP-клиент для Telegram"))?;
+            .map_err(|_| anyhow::anyhow!("failed to create HTTP client for Telegram"))?;
         let body = SendMessage {
             chat_id: job.chat_id,
             text: &job.text,
         };
-        // В URL есть токен: наружу не отдаём ошибки reqwest и тело ответа.
+        // The URL contains a token: do not expose reqwest errors or the response body.
         let response = client
             .post(self.endpoint.clone())
             .json(&body)
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("не удалось отправить запрос в Telegram Bot API"))?;
+            .map_err(|_| anyhow::anyhow!("failed to send request to Telegram Bot API"))?;
         let status = response.status();
         anyhow::ensure!(
             status.is_success(),
-            "Telegram Bot API ответил HTTP {status}"
+            "Telegram Bot API returned HTTP {status}"
         );
         let response: BotResponse = response
             .json()
             .await
-            .map_err(|_| anyhow::anyhow!("не удалось прочитать ответ Telegram Bot API"))?;
-        anyhow::ensure!(response.ok, "Telegram Bot API отклонил сообщение");
+            .map_err(|_| anyhow::anyhow!("failed to read Telegram Bot API response"))?;
+        anyhow::ensure!(response.ok, "Telegram Bot API rejected the message");
         Ok(())
     }
 }
@@ -173,15 +173,15 @@ fn send_message_endpoint(token: &str) -> anyhow::Result<reqwest::Url> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     });
-    anyhow::ensure!(valid, "неверный формат токена Telegram-бота");
+    anyhow::ensure!(valid, "invalid Telegram bot token format");
     reqwest::Url::parse(&format!("https://api.telegram.org/bot{token}/sendMessage"))
-        .map_err(|_| anyhow::anyhow!("не удалось построить URL Telegram Bot API"))
+        .map_err(|_| anyhow::anyhow!("failed to build Telegram Bot API URL"))
 }
 
 fn message_text(message: &str) -> &str {
     let message = message.trim();
     if message.is_empty() {
-        return "Новое уведомление в Своде";
+        return "New notification in SVOD";
     }
     let mut units = 0;
     for (index, ch) in message.char_indices() {
@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(endpoint.path(), "/bot123:fake_secret-test/sendMessage");
         let token = "123:fake_secret/../";
         let Err(error) = send_message_endpoint(token) else {
-            anyhow::bail!("токен с разделителями пути был принят");
+            anyhow::bail!("token with path separators was accepted");
         };
         assert!(!format!("{error:?}").contains("fake_secret"));
         Ok(())
@@ -213,10 +213,10 @@ mod tests {
 
     #[test]
     fn telegram_text_is_nonempty_and_preserves_unicode_at_the_limit() {
-        let long = format!("{}и", "🧪".repeat(2048));
+        let long = format!("{}x", "🧪".repeat(2048));
         let text = message_text(&long);
         assert_eq!(text.encode_utf16().count(), 4096);
         assert!(text.ends_with('🧪'));
-        assert_eq!(message_text(" \n "), "Новое уведомление в Своде");
+        assert_eq!(message_text(" \n "), "New notification in SVOD");
     }
 }

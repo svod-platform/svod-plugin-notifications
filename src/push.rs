@@ -1,47 +1,44 @@
-//! Web Push: уведомление доходит, когда вкладка закрыта.
+//! Web Push: notifications arrive even when the tab is closed.
 //!
-//! # Почему push БЕЗ текста внутри
+//! # Why the push contains NO text
 //!
-//! Стандарт разрешает класть в push зашифрованное тело (RFC 8291), но мы шлём
-//! пустой push, а текст service worker забирает сам обычным запросом к API.
-//! Две причины, обе весомые.
+//! The standard allows an encrypted payload in a push (RFC 8291), but we send an empty push and
+//! have the service worker fetch the text itself with a regular API request. There are two reasons,
+//! both significant.
 //!
-//! Первая — приватность. Тело push проходит через чужую службу доставки (Google
-//! для Chrome, Apple для Safari, Mozilla для Firefox). Даже зашифрованное, оно
-//! лежит у них до доставки. Пустой push не несёт ничего: посредник узнаёт лишь
-//! то, что кому-то что-то пришло. Для трекера задач ВШЭ это правильный
-//! умолчальный выбор.
+//! The first reason is privacy. The delivery service can see that a push was sent, but does not
+//! receive the notification content.
 //!
-//! Вторая — цена. Шифрование по RFC 8291 требует ECDH на P-256, HKDF и AES-GCM;
-//! это отдельные библиотеки, которых в проекте нет. Подпись VAPID — обычный JWT
-//! на ES256, и его уже умеет `jsonwebtoken`. Пустой push обходится тем, что есть.
+//! The second is cost. RFC 8291 encryption requires ECDH on P-256, HKDF, and AES-GCM; these need
+//! separate libraries that the project does not have. VAPID signing is a regular JWT using ES256,
+//! which `jsonwebtoken` already supports. An empty push needs only what is already available.
 //!
-//! Цена решения названа честно: service worker должен сходить за текстом, и если
-//! человек вышел из системы, он увидит уведомление без подробностей.
+//! The trade-off is explicit: the service worker has to fetch the text, and if the user has signed
+//! out, they will see the notification without details.
 //!
-//! # Ключи VAPID
+//! # VAPID keys
 //!
-//! Пара ключей делается ОДИН раз и живёт в окружении. Генерация — руками:
+//! Generate the key pair ONCE and keep it in the environment. Generate it manually:
 //!
 //! ```text
 //! openssl ecparam -name prime256v1 -genkey -noout \
 //!   | openssl pkcs8 -topk8 -nocrypt -out vapid.pem
 //!
-//! # закрытый ключ ОДНОЙ строкой — так его удобно вставить в поле окружения
-//! base64 < vapid.pem | tr -d '\\n'
+//! # private key on ONE line, so it can be pasted easily into an environment variable field base64
+//! < vapid.pem | tr -d '\\n'
 //!
-//! # открытый ключ для браузера
-//! openssl ec -in vapid.pem -pubout -outform DER | tail -c 65 | base64 | tr '+/' '-_' | tr -d '=\n'
+//! # public key for the browser openssl ec -in vapid.pem -pubout -outform DER | tail -c 65 | base64
+//! | tr '+/' '-_' | tr -d '=\\n'
 //! ```
 //!
-//! ФОРМАТ ВАЖЕН: нужен PKCS#8, то есть «BEGIN PRIVATE KEY». Ключ прямо от
-//! `ecparam` («BEGIN EC PRIVATE KEY») не читается, и ошибка при этом выглядит
-//! как молчаливо неотправленный push — подписи просто нет. Отсюда конвейер из
-//! двух команд, а не одна.
+//! FORMAT MATTERS: the key must be PKCS#8, i.e. “BEGIN PRIVATE KEY”. A key produced directly by
+//! `ecparam` (“BEGIN EC PRIVATE KEY”) cannot be read. The error looks like a push that silently
+//! failed to send—the signature is simply missing. That is why generation uses a two-command
+//! pipeline rather than one command.
 //!
-//! Первая команда даёт закрытый ключ (VAPID_PRIVATE_KEY, целиком в PEM), вторая
-//! — открытый в том виде, в каком его ждёт браузер (VAPID_PUBLIC_KEY).
-//! Закрытый ключ в репозиторий не кладётся и агентом не вводится.
+//! The first command produces the private key (VAPID_PRIVATE_KEY, the complete PEM); the second
+//! produces the public key in the format expected by the browser (VAPID_PUBLIC_KEY). Do not commit
+//! the private key to the repository or enter it through the agent.
 use std::sync::Arc;
 
 use axum::{
@@ -63,7 +60,7 @@ use svod_kernel::{
 use crate::NotificationsCtx;
 use crate::store::PushSubscription;
 
-/// Доставка в браузер и HTTP-методы управления подписками.
+/// Browser delivery and HTTP methods for managing subscriptions.
 pub struct WebPushNotificationsPlugin;
 svod_kernel::port!(WebPushNotificationsPlugin, "WebPushNotifications");
 
@@ -72,7 +69,7 @@ impl Plugin for WebPushNotificationsPlugin {
     fn manifest(&self) -> PluginManifest {
         crate::channel_manifest(
             "notifications-web-push",
-            "Уведомления Web Push",
+            "Web Push notifications",
             &[Self::NAME],
         )
     }
@@ -95,7 +92,7 @@ impl Plugin for WebPushNotificationsPlugin {
     }
 }
 
-/// Открытый ключ — его браузер подмешивает в подписку.
+/// The public key, which the browser adds to the subscription.
 fn public_key() -> Option<String> {
     std::env::var("VAPID_PUBLIC_KEY")
         .ok()
@@ -110,21 +107,21 @@ fn private_key() -> Option<String> {
     Some(normalize_pem(&raw))
 }
 
-/// Привести ключ к настоящему PEM, как бы его ни вставили.
+/// Normalize the key to valid PEM, regardless of how it was provided.
 ///
-/// Поля переменных окружения однострочные, а PEM — многострочный, и человек
-/// неизбежно оказывается перед выбором: ломать формат или мучиться с переносами.
-/// Поэтому принимаем три вида и сами приводим к нужному:
-///   * настоящий PEM с переносами — как есть;
-///   * одну строку, где переносы записаны как `\n` — разворачиваем;
-///   * base64 от всего файла — раскодируем.
+/// Environment variable fields accept one line, while PEM is multiline, so users inevitably have to
+/// choose between breaking the format and wrestling with line breaks. We accept three forms and
+/// normalize them:
+///   * PEM with line breaks, as-is;
+///   * a single line with line breaks written as `\\n`—we expand them;
+///   * base64 of the entire file—we decode it.
 ///
-/// Это дешевле, чем инструкция «вставьте многострочное значение»: инструкцию
-/// прочитают один раз, а ошибутся при каждом обновлении ключа.
+/// This is cheaper than an instruction to “paste a multiline value”: people will read the
+/// instruction once, but make a mistake every time they rotate the key.
 fn normalize_pem(raw: &str) -> String {
     let s = raw.trim();
     if s.contains("BEGIN") {
-        // Литеральные \n превращаем в настоящие переносы; настоящие не трогаем.
+        // Convert literal \\n to actual line breaks; leave actual line breaks unchanged.
         return s.replace("\\n", "\n");
     }
     let engine = base64::engine::general_purpose::STANDARD;
@@ -134,14 +131,14 @@ fn normalize_pem(raw: &str) -> String {
     }
 }
 
-/// Кто отправитель: адрес почты или сайта. Push-службы требуют контакт, чтобы
-/// было кому написать, если отправитель ведёт себя плохо.
+/// The sender identity: an email address or website. Push services require a contact so they have
+/// someone to reach if the sender misbehaves.
 fn contact() -> String {
     std::env::var("VAPID_CONTACT").unwrap_or_else(|_| "mailto:admin@localhost".into())
 }
 
-/// Источник адреса подписки: `https://fcm.googleapis.com/...` → `https://fcm.googleapis.com`.
-/// В JWT кладётся именно он, а не полный адрес: так требует стандарт.
+/// Subscription endpoint origin: `https://fcm.googleapis.com/...` → `https://fcm.googleapis.com`.
+/// The JWT contains the origin, not the full URL, as required by the standard.
 fn origin_of(endpoint: &str) -> Option<String> {
     let rest = endpoint.strip_prefix("https://")?;
     let host = rest.split('/').next()?;
@@ -155,11 +152,10 @@ struct VapidClaims {
     sub: String,
 }
 
-/// Подписать VAPID-заголовок для одной push-службы.
+/// Sign a VAPID header for one push service.
 ///
-/// Заголовок живёт 12 часов и привязан к источнику: подпись, сделанную для
-/// Google, нельзя предъявить Apple. Поэтому подписываем на каждую службу
-/// отдельно, а не один раз на всех.
+/// The header is valid for 12 hours and bound to an origin: a signature made for Google cannot be
+/// presented to Apple. So we sign separately for each service, not once for all of them.
 fn vapid_header(endpoint: &str) -> Option<String> {
     build_vapid(
         &private_key()?,
@@ -177,11 +173,11 @@ fn now_secs() -> u64 {
         .unwrap_or_default()
 }
 
-/// Собственно подпись — ЧИСТАЯ функция: ключи и время приходят параметрами.
+/// The signing operation itself is a PURE function: keys and time are passed as parameters.
 ///
-/// Так она проверяется тестом на настоящем ключе. Пока чтение окружения было
-/// внутри, тесты дрались за общие на процесс переменные и падали через раз —
-/// зелёный результат зависел от порядка запуска, а это хуже красного.
+/// This lets us test it with a real key. When environment access was inside the function, tests
+/// competed over process-wide variables and failed intermittently. A green result depended on the
+/// test execution order, which is worse than a red one.
 fn build_vapid(pem: &str, pubkey: &str, contact: &str, endpoint: &str, now: u64) -> Option<String> {
     let claims = VapidClaims {
         aud: origin_of(endpoint)?,
@@ -194,15 +190,15 @@ fn build_vapid(pem: &str, pubkey: &str, contact: &str, endpoint: &str, now: u64)
     Some(format!("vapid t={jwt}, k={pubkey}"))
 }
 
-/// Разослать пустой push всем подпискам адресатов.
+/// Send an empty push to all recipient subscriptions.
 ///
-/// Best-effort: доставка не должна влиять на результат действия, ради которого
-/// уведомление и возникло. Подписка, на которую служба ответила 404 или 410,
-/// удаляется — так браузер сообщает, что её больше нет.
+/// Best effort: delivery must not affect the result of the action that triggered the notification.
+/// Delete subscriptions whose service returns 404 or 410; this is how the browser reports that a
+/// subscription no longer exists.
 pub(crate) async fn notify_subscribers(state: &svod_kernel::AppState, recipients: &[String]) {
     if public_key().is_none() || private_key().is_none() {
-        // Ключи не настроены — молча ничего не делаем. Это не поломка: push
-        // включается отдельно, а колокольчик и почта работают и без него.
+        // If keys are not configured, do nothing silently. This is not a failure: push is enabled
+        // separately, and the bell and email work without it.
         return;
     }
     let Some(repo) = state.get::<dyn crate::store::NotificationRepo>() else {
@@ -211,19 +207,19 @@ pub(crate) async fn notify_subscribers(state: &svod_kernel::AppState, recipients
     let client = match crate::http_client().build() {
         Ok(client) => client,
         Err(e) => {
-            tracing::warn!("не удалось создать HTTP-клиент для Web Push: {e}");
+            tracing::warn!("failed to create HTTP client for Web Push: {e}");
             return;
         }
     };
-    // Считаем отправленное: без этого «push не пришёл» неотличимо от «push не
-    // отправляли». Первая же проверка на живых людях уткнулась ровно в это.
+    // Count sent pushes: otherwise, “push didn't arrive” is indistinguishable from “push wasn't
+    // sent”. The very first check with real users ran into exactly this.
     let mut sent = 0usize;
     let mut failed = 0usize;
     for uid in recipients {
         let subs = match repo.list_push_subscriptions(uid).await {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!("подписки push недоступны: {e}");
+                tracing::warn!("push subscriptions unavailable: {e}");
                 continue;
             }
         };
@@ -234,30 +230,30 @@ pub(crate) async fn notify_subscribers(state: &svod_kernel::AppState, recipients
             let res = client
                 .post(&sub.endpoint)
                 .header("Authorization", auth)
-                // Пустое тело: содержимое service worker заберёт сам.
+                // Empty body: the service worker will fetch the content itself.
                 .header("Content-Length", "0")
-                // Сколько служба хранит уведомление, если устройство офлайн.
+                // How long the service keeps the notification if the device is offline.
                 .header("TTL", "86400")
                 .header("Urgency", "normal")
                 .send()
                 .await;
             match res {
                 Ok(r) if r.status() == StatusCode::NOT_FOUND || r.status() == StatusCode::GONE => {
-                    // Так браузер сообщает, что подписки больше нет.
-                    tracing::info!(uid = %uid, status = %r.status(), "подписка устарела — убираю");
+                    // This is how the browser reports that the subscription no longer exists.
+                    tracing::info!(uid = %uid, status = %r.status(), "push subscription expired — removing");
                     let _ = repo.delete_push_subscription(&sub.endpoint).await;
                     failed += 1;
                 }
                 Ok(r) if !r.status().is_success() => {
                     let status = r.status();
-                    // Текст ответа службы — единственное, что объясняет отказ:
-                    // FCM пишет туда и про негодную подпись, и про чужой ключ.
+                    // The service's response text is the only explanation for a rejection: FCM
+                    // reports both invalid signatures and mismatched keys there.
                     let body = r.text().await.unwrap_or_default();
                     tracing::warn!(
                         uid = %uid,
                         %status,
                         body = %body.chars().take(200).collect::<String>(),
-                        "push не принят службой доставки"
+                        "push not accepted by delivery service"
                     );
                     failed += 1;
                 }
@@ -266,25 +262,25 @@ pub(crate) async fn notify_subscribers(state: &svod_kernel::AppState, recipients
                         uid = %uid,
                         status = %r.status(),
                         service = %origin_of(&sub.endpoint).unwrap_or_default(),
-                        "push отправлен"
+                        "push sent"
                     );
                     sent += 1;
                 }
                 Err(e) => {
-                    tracing::warn!(uid = %uid, "push не отправлен: {e}");
+                    tracing::warn!(uid = %uid, "push not sent: {e}");
                     failed += 1;
                 }
             }
         }
     }
     if sent > 0 || failed > 0 {
-        tracing::info!(sent, failed, "рассылка push завершена");
+        tracing::info!(sent, failed, "push delivery complete");
     } else {
-        // Ни одной подписки: канал включён, но никто не подписан. Молчание в
-        // этом случае — самый частый повод решить, что «push не работает».
+        // No subscriptions: the channel is enabled, but nobody is subscribed. Silence in this case
+        // is the most common reason people conclude that “push doesn't work”.
         tracing::info!(
             recipients = recipients.len(),
-            "push никому не ушёл: подписок нет"
+            "push not sent to anyone: no subscriptions"
         );
     }
 }
@@ -292,13 +288,13 @@ pub(crate) async fn notify_subscribers(state: &svod_kernel::AppState, recipients
 #[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PushKey {
-    /// Открытый ключ VAPID. Пусто — push на сервере не настроен.
+    /// VAPID public key. Empty means push is not configured on the server.
     pub public_key: String,
 }
 
 #[utoipa::path(
     get, path = "/api/v1/push/key", tag = "notifications",
-    description = "Открытый ключ VAPID для подписки браузера. Пустая строка — push не настроен.",
+    description = "VAPID public key for browser subscriptions. An empty string means push is not configured.",
     responses((status = 200, body = PushKey))
 )]
 pub async fn key() -> Json<PushKey> {
@@ -310,7 +306,7 @@ pub async fn key() -> Json<PushKey> {
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscribeRequest {
-    /// Адрес, выданный push-службой браузера.
+    /// Endpoint provided by the browser's push service.
     pub endpoint: String,
     #[serde(default)]
     pub p256dh: String,
@@ -332,7 +328,7 @@ pub async fn subscribe(
         return Err(AppError::Unauthorized);
     }
     if req.endpoint.trim().is_empty() {
-        return Err(AppError::BadRequest("адрес подписки пуст".into()));
+        return Err(AppError::BadRequest("subscription URL is empty".into()));
     }
     cx.repo
         .save_push_subscription(PushSubscription {
@@ -348,19 +344,17 @@ pub async fn subscribe(
 #[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceView {
-    /// Служба доставки — по ней узнаётся браузер: Google для Chrome и
-    /// производных, Apple для Safari, Mozilla для Firefox.
+    /// The delivery service identifies the browser: Google for Chrome and its derivatives, Apple
+    /// for Safari, Mozilla for Firefox.
     pub service: String,
-    /// Хвост адреса подписки: по нему можно отличить одно устройство от другого,
-    /// не показывая адрес целиком (он secret-like: по нему шлют push).
+    /// The tail of the subscription endpoint: distinguishes devices without showing the full
+    /// endpoint (it is secret-like because it can be used to send a push).
     pub tail: String,
 }
 
 #[utoipa::path(
     get, path = "/api/v1/push/devices", tag = "notifications",
-    description = "Устройства, подписанные на push. Нужен, чтобы понимать, куда \
-уходят уведомления: подписок бывает несколько, и успешная отправка могла уйти \
-в браузер, в который человек сейчас не смотрит.",
+    description = "List devices subscribed to push notifications. A successful delivery can reach a different browser when a user has several subscriptions.",
     responses((status = 200, body = [DeviceView]), (status = 401))
 )]
 pub async fn devices(
@@ -412,17 +406,16 @@ pub async fn unsubscribe(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Открытый ключ в том виде, в каком его ждёт браузер: base64url без набивки.
-/// Оставлено рядом с ключами, чтобы проверять формат тестом, а не глазами.
+/// The public key in the format expected by the browser: unpadded base64url. Kept next to the keys
+/// so a test can verify the format instead of relying on visual inspection.
 ///
-/// Только для тестов: в боевом пути ключ приходит из настроек и проверяется
-/// самим браузером при подписке. Без пометки это мёртвый код, на который CI
-/// справедливо ругается.
+/// For tests only: in production, the key comes from configuration and the browser validates it
+/// when subscribing. Without this annotation, the code is dead and CI rightly complains.
 #[cfg(test)]
 pub(crate) fn key_looks_valid(k: &str) -> bool {
     let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     match engine.decode(k) {
-        // Несжатая точка кривой P-256: 0x04 и две координаты по 32 байта.
+        // An uncompressed P-256 curve point: 0x04 followed by two 32-byte coordinates.
         Ok(bytes) => bytes.len() == 65 && bytes[0] == 4,
         Err(_) => false,
     }
@@ -432,16 +425,15 @@ pub(crate) fn key_looks_valid(k: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Ключ сгенерирован openssl для тестов: ничего не защищает и нигде
-    /// больше не используется.
+    /// Generated by openssl for tests: protects nothing and is not used anywhere else.
     const TEST_PEM: &str = r#"-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgYyQv1C3cbJsJl4iR
 5FvUDlrqNNmovXSxCx36vz4GYsyhRANCAASddi2VIGr+UF2IA0U5JbF983Qee4hW
 vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
 -----END PRIVATE KEY-----"#;
 
-    /// Источник для подписи берётся из адреса подписки: подпись для Google
-    /// нельзя предъявить Apple, поэтому в JWT идёт именно служба, а не путь.
+    /// The signing source comes from the subscription URL: a signature for Google cannot be
+    /// presented to Apple, so the JWT uses the service, not the path.
     #[test]
     fn origin_comes_from_subscription_url() {
         assert_eq!(
@@ -452,15 +444,14 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
             origin_of("https://web.push.apple.com/QWERTY"),
             Some("https://web.push.apple.com".into())
         );
-        // Неподдерживаемая схема: подписи не будет, и это лучше, чем подписать
-        // неизвестно что.
+        // Unsupported scheme: no signature is generated, which is better than signing something
+        // unknown.
         assert_eq!(origin_of("http://insecure.example/x"), None);
-        assert_eq!(origin_of("мусор"), None);
+        assert_eq!(origin_of("garbage"), None);
     }
 
-    /// Подпись собирается настоящим ключом и разбирается обратно. Ключ ниже
-    /// сделан openssl специально для теста, больше нигде не используется и
-    /// ничего не защищает.
+    /// The signature is created with a real key and parsed back. The key below was generated with
+    /// openssl specifically for this test; it is not used anywhere else and protects nothing.
     #[test]
     fn vapid_header_is_signed_with_a_real_key() -> anyhow::Result<()> {
         use anyhow::Context;
@@ -472,26 +463,25 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
             "https://fcm.googleapis.com/fcm/send/x",
             1_000_000,
         )
-        .context("подпись не получилась")?;
+        .context("signature failed")?;
         assert!(h.starts_with("vapid t="), "{h}");
-        assert!(h.contains(", k=BJ12"), "открытый ключ в заголовке: {h}");
+        assert!(h.contains(", k=BJ12"), "public key in header: {h}");
         let (jwt, _) = h
             .trim_start_matches("vapid t=")
             .split_once(", k=")
-            .context("нет разделителя токена и ключа")?;
-        assert_eq!(jwt.split('.').count(), 3, "JWT из трёх частей: {jwt}");
+            .context("no separator between token and key")?;
+        assert_eq!(jwt.split('.').count(), 3, "three-part JWT: {jwt}");
         Ok(())
     }
 
-    /// Ключ принимается в трёх видах: многострочный PEM, одна строка с
-    /// литеральными \n и base64 от всего файла. Иначе человек, вставляя секрет
-    /// в однострочное поле, каждый раз выбирает между «сломать формат» и
-    /// «мучиться с переносами».
+    /// Accepts the key in three formats: multiline PEM, a single line with literal \\n, and base64
+    /// of the entire file. Otherwise, when pasting a secret into a single-line field, users have to
+    /// choose between “breaking the format” and “struggling with line breaks.”
     #[test]
     fn accepts_multiline_escaped_and_base64_pem() {
         let pem = TEST_PEM.trim();
 
-        // Как есть.
+        // As is.
         assert!(normalize_pem(pem).contains("BEGIN PRIVATE KEY"));
         assert!(
             build_vapid(
@@ -504,9 +494,9 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
             .is_some()
         );
 
-        // Одной строкой, переносы записаны как \n.
+        // On one line, with line breaks written as \\n.
         let one_line = pem.replace('\n', "\\n");
-        assert!(!one_line.contains('\n'), "проба действительно однострочная");
+        assert!(!one_line.contains('\n'), "probe is indeed single-line");
         let restored = normalize_pem(&one_line);
         assert!(
             build_vapid(
@@ -517,16 +507,13 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
                 0
             )
             .is_some(),
-            "подпись собирается из однострочного ключа"
+            "signature is built from a single-line key"
         );
 
-        // base64 от всего файла.
+        // Base64 of the entire file.
         let b64 = base64::engine::general_purpose::STANDARD.encode(pem);
         let restored = normalize_pem(&b64);
-        assert!(
-            restored.contains("BEGIN PRIVATE KEY"),
-            "base64 раскодирован"
-        );
+        assert!(restored.contains("BEGIN PRIVATE KEY"), "base64 decoded");
         assert!(
             build_vapid(
                 &restored,
@@ -539,12 +526,12 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
         );
     }
 
-    /// Негодный ключ не превращается в «отправлено»: подписи просто нет.
+    /// An invalid key does not turn into “sent”: no signature is generated.
     #[test]
     fn invalid_key_cannot_sign_vapid_header() {
         assert!(
             build_vapid(
-                "не ключ",
+                "not a key",
                 "BJ12",
                 "mailto:a@b.c",
                 "https://fcm.googleapis.com/x",
@@ -554,16 +541,16 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
         );
     }
 
-    /// Неподдерживаемый адрес подписки тоже не подписывается — иначе мы бы
-    /// отправляли подпись неизвестно кому.
+    /// An unsupported subscription URL is not signed either; otherwise, we would be sending a
+    /// signature to an unknown recipient.
     #[test]
     fn unsupported_url_scheme_prevents_signing() {
         assert!(build_vapid(TEST_PEM, "BJ12", "mailto:a@b.c", "http://insecure/x", 0).is_none());
     }
 
-    /// Ключ проверяем по форме, а не по длине строки: base64 без набивки, 65
-    /// байт, первый — признак несжатой точки. Кривой ключ виден сразу, а не
-    /// при первой отправке.
+    /// Validate the key's structure, not the string length: unpadded base64, 65 bytes, first byte
+    /// is the uncompressed-point marker. A malformed key is caught immediately, not on the first
+    /// send.
     #[test]
     fn validates_public_key_format() {
         let good = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode({
@@ -573,15 +560,18 @@ vEl5ovJDK+9Wnlo8AJHDCAHqZdOWBD/v/WXwWXeiEv1zVNHtSZ28BkDl
         });
         assert!(key_looks_valid(&good));
 
-        assert!(!key_looks_valid(""), "пусто — не ключ");
-        assert!(!key_looks_valid("не base64!!"), "мусор — не ключ");
+        assert!(!key_looks_valid(""), "empty — not a key");
+        assert!(!key_looks_valid("not base64!!"), "garbage — not a key");
         let short = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([4u8; 10]);
-        assert!(!key_looks_valid(&short), "короткий — не ключ");
+        assert!(!key_looks_valid(&short), "too short — not a key");
         let wrong_tag = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode({
             let mut v = vec![2u8];
             v.extend(std::iter::repeat_n(7u8, 64));
             v
         });
-        assert!(!key_looks_valid(&wrong_tag), "сжатая точка — не наш формат");
+        assert!(
+            !key_looks_valid(&wrong_tag),
+            "compressed point — unsupported format"
+        );
     }
 }

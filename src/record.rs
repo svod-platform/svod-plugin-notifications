@@ -1,16 +1,15 @@
-//! Сохраняет персональные уведомления и передаёт их подключённым каналам.
+//! Persists personal notifications and forwards them to connected channels.
 use std::collections::BTreeSet;
 
 use uuid::Uuid;
 
-use crate::{
-    EmailNotificationsPlugin, WebPushNotificationsPlugin, store::Notification,
-    telegram::TelegramDelivery,
-};
+use crate::{DeliveryChannels, EmailNotificationsPlugin, store::Notification};
+#[cfg(feature = "static-channels")]
+use crate::{WebPushNotificationsPlugin, telegram::TelegramDelivery};
 use svod_kernel::events::Event;
 
-/// Раскрытие адресатов события в логины получателей: роли → пользователи
-/// (через справочник учёток) ∪ прямые логины, минус сам инициатор.
+/// Expand event recipients into recipient logins: roles → users (via the user directory) ∪ direct
+/// logins, minus the initiator.
 async fn resolve_recipients(
     state: &svod_kernel::AppState,
     ev: &Event,
@@ -29,8 +28,8 @@ async fn resolve_recipients(
     set.into_iter().collect()
 }
 
-/// Сохраняет уведомления и отправляет их адресатам. События без адресатов
-/// не порождают уведомлений.
+/// Persists notifications and sends them to recipients. Events with no recipients do not produce
+/// notifications.
 pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) {
     let recipients = resolve_recipients(state, ev, actor_sub).await;
     if recipients.is_empty() {
@@ -57,10 +56,10 @@ pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) 
         tracing::warn!("failed to store notifications: {e}");
     }
 
-    // Живой канал: то же уведомление уходит в шину АДРЕСНО, чтобы подписчик
-    // узнал «позвали тебя», а не «что-то изменилось». Без этого слушателю
-    // приходилось на каждое изменение в системе перечитывать свой список —
-    // опрос, только замаскированный под push.
+    // Live channel: the same notification is sent to the bus with its recipient explicitly
+    // addressed, so the subscriber learns “you were invited,” not “something changed.” Without
+    // this, the listener would have to reread their list on every system change—polling disguised
+    // as push.
     let mut live = Event::broadcast(
         "notification",
         ev.object_id,
@@ -70,33 +69,44 @@ pub async fn record(state: &svod_kernel::AppState, ev: &Event, actor_sub: &str) 
         ev.occurred_at.clone(),
     );
     live.audience_users = recipients.clone();
+    live.version_id = ev.version_id;
     live.anchor = ev.anchor;
     svod_kernel::events::publish(state, live);
 
+    deliver(state, ev, &recipients).await;
+}
+
+/// Forward an already persisted notification to the resolved recipients only.
+pub async fn deliver(state: &svod_kernel::AppState, ev: &Event, recipients: &[String]) {
+    if let Some(channels) = state.get::<dyn DeliveryChannels>() {
+        channels.notify(state, recipients, &ev.message).await;
+    }
+    #[cfg(feature = "static-channels")]
     if state.get::<WebPushNotificationsPlugin>().is_some() {
-        crate::push::notify_subscribers(state, &recipients).await;
+        crate::push::notify_subscribers(state, recipients).await;
     }
     if state.get::<EmailNotificationsPlugin>().is_some() {
-        crate::email::notify(state, ev, &recipients).await;
+        crate::email::notify(state, ev, recipients).await;
     }
+    #[cfg(feature = "static-channels")]
     if let Some(telegram) = state.get::<TelegramDelivery>() {
-        telegram.notify(state, &ev.message, &recipients).await;
+        telegram.notify(state, &ev.message, recipients).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        NotificationsPlugin, TelegramNotificationsPlugin,
-        email::{EMAIL_JOB, Letter},
-        store::NotificationRepo,
-    };
+    use crate::{NotificationsPlugin, email::EMAIL_JOB, store::NotificationRepo};
+    #[cfg(feature = "static-channels")]
+    use crate::{TelegramNotificationsPlugin, email::Letter};
+    #[cfg(feature = "static-channels")]
     use axum::{ServiceExt, body::Body, extract::Request, http::StatusCode, response::Response};
     use diesel_async::AsyncPgConnection;
+    #[cfg(feature = "static-channels")]
+    use std::convert::Infallible;
     use std::{
         collections::BTreeMap,
-        convert::Infallible,
         sync::{Arc, Mutex, PoisonError},
     };
     use svod_kernel::{
@@ -116,7 +126,8 @@ mod tests {
         storage::Storage,
     };
 
-    /// Справочник людей установки — за швом платформы; здесь подставляем свой.
+    /// The installation's user directory is behind the platform seam; provide its implementation
+    /// here.
     struct FakeDirectory(Vec<DirectoryEntry>);
 
     #[async_trait::async_trait]
@@ -131,7 +142,7 @@ mod tests {
             uid: username.into(),
             username: username.into(),
             name: username.into(),
-            email: Some(format!("{username}@hse.ru")),
+            email: Some(format!("{username}@example.org")),
             role: role.into(),
             avatar_url: None,
             timezone: None,
@@ -159,12 +170,12 @@ mod tests {
             person("reader", "reader"),
         ]);
 
-        // Роль раскрывается в людей: адресатов ищем в справочнике установки.
+        // Expand a role into users: look up recipients in the installation's user directory.
         let to = resolve_recipients(&state, &event(&["admin"], &[]), "").await;
         assert_eq!(to, vec!["admin1".to_string(), "admin2".to_string()]);
 
-        // Инициатор себе уведомление не получает — иначе каждый видит эхо своих
-        // же действий.
+        // The initiator does not receive their own notification; otherwise, everyone sees an echo
+        // of their own actions.
         let to = resolve_recipients(&state, &event(&["admin"], &[]), "admin1").await;
         assert_eq!(to, vec!["admin2".to_string()]);
     }
@@ -176,7 +187,7 @@ mod tests {
         assert_eq!(
             to,
             vec!["admin1".to_string(), "author".to_string()],
-            "объединение ролей и прямых адресатов без повторов"
+            "combine roles and direct recipients without duplicates"
         );
     }
 
@@ -187,7 +198,7 @@ mod tests {
             resolve_recipients(&state, &event(&[], &[]), "")
                 .await
                 .is_empty(),
-            "широковещательное событие не порождает персональных уведомлений"
+            "broadcast event does not generate personal notifications"
         );
     }
 
@@ -219,14 +230,14 @@ mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .replace(notifier);
-            assert!(previous.is_none(), "диспетчер устанавливается один раз");
+            assert!(previous.is_none(), "dispatcher is installed once");
         }
 
         fn notify<'a>(&'a self, event: &'a Event, actor: &'a str) -> NotifyFuture<'a> {
             let notifier = self.notifier.lock().unwrap_or_else(PoisonError::into_inner);
             match notifier.as_ref() {
                 Some(notify) => notify(event, actor),
-                None => panic!("диспетчер не подключён"),
+                None => panic!("dispatcher not connected"),
             }
         }
     }
@@ -293,7 +304,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(kind, handler);
-            assert!(previous.is_none(), "повторная регистрация задания {kind}");
+            assert!(previous.is_none(), "duplicate job registration {kind}");
         }
     }
 
@@ -390,6 +401,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "static-channels")]
     #[tokio::test]
     async fn email_and_telegram_enqueue_only_their_own_recipients() -> anyhow::Result<()> {
         let mut registry = PluginRegistry::new([]);
@@ -405,20 +417,20 @@ mod tests {
         )?));
         let (_state, bus, queue) = setup(&registry).await?;
         let mut ev = event(&["admin"], &["alex", "actor", "unmapped"]);
-        ev.message = "Новая версия".into();
+        ev.message = "New version".into();
         bus.notify(&ev, "actor").await;
         bus.notify(&event(&[], &[]), "actor").await;
         let queue = queue.pending.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(queue.len(), 2);
         let letter: Letter = serde_json::from_slice(&queue[0].1)?;
         assert_eq!(queue[0].0, EMAIL_JOB);
-        assert_eq!(letter.to, "alex@hse.ru");
-        assert_eq!(letter.card.title, "Новая версия");
+        assert_eq!(letter.to, "alex@example.org");
+        assert_eq!(letter.card.title, "New version");
         assert_eq!(queue[1].0, "notifications.telegram");
         let telegram: serde_json::Value = serde_json::from_slice(&queue[1].1)?;
         assert_eq!(
             telegram,
-            serde_json::json!({"recipient":"alex", "chat_id":800, "text":"Новая версия"})
+            serde_json::json!({"recipient":"alex", "chat_id":800, "text":"New version"})
         );
         assert_eq!(
             bus.published
@@ -437,21 +449,21 @@ mod tests {
         registry.register(Box::new(EmailNotificationsPlugin));
         let (state, bus, queue) = setup(&registry).await?;
         let mut ev = event(&[], &["alex"]);
-        ev.message = "Новая версия".into();
+        ev.message = "New version".into();
         bus.notify(&ev, "").await;
         let (_, payload) = queue
             .pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pop()
-            .ok_or_else(|| anyhow::anyhow!("письмо не поставлено в очередь"))?;
+            .ok_or_else(|| anyhow::anyhow!("email not queued"))?;
         let handler = queue
             .handlers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(EMAIL_JOB)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("не подключена обработка писем"))?;
+            .ok_or_else(|| anyhow::anyhow!("email handling not connected"))?;
         let snapshot = state.require::<SettingsSnapshot>();
         let mut settings = snapshot.get();
         settings.smtp_from = "new-address@example.invalid".into();
@@ -466,12 +478,13 @@ mod tests {
         let sent = mailer.sent.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "new-address@example.invalid");
-        assert_eq!(sent[0].1, "alex@hse.ru");
-        assert_eq!(sent[0].2, "Новая версия");
-        assert!(sent[0].3.contains("Автор действия: actor"));
+        assert_eq!(sent[0].1, "alex@example.org");
+        assert_eq!(sent[0].2, "New version");
+        assert!(sent[0].3.contains("Action by: actor"));
         Ok(())
     }
 
+    #[cfg(feature = "static-channels")]
     async fn get_status(
         mut router: impl ServiceExt<Request, Response = Response, Error = Infallible>,
         path: &str,
@@ -482,6 +495,7 @@ mod tests {
         Ok(router.call(request).await?.status())
     }
 
+    #[cfg(feature = "static-channels")]
     #[tokio::test]
     async fn push_http_and_openapi_follow_plugin_selection() -> anyhow::Result<()> {
         for (enable_push, disabled, expected) in [

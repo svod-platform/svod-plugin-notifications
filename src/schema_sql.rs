@@ -1,16 +1,15 @@
-//! Таблицы плагина: он привозит их с собой.
+//! Plugin tables: the plugin brings them along.
 //!
-//! Раньше DDL лежал в общем каталоге миграций продукта — плагин был
-//! несамодостаточен, и новый проект на платформе вынужден был копировать чужие
-//! миграции целиком, вместе с таблицами, которые ему не нужны.
+//! Previously, the DDL lived in the product's shared migrations directory, making the plugin
+//! non-self-contained. A new platform project had to copy all the unrelated migrations, including
+//! tables it did not need.
 //!
-//! **Существующие установки не трогаются.** Первая миграция помечена
-//! отметкой-признаком: если таблица уже есть (её создали общие миграции), она
-//! отмечается как применённая и НЕ выполняется. В новом проекте, где таблиц
-//! нет, плагин создаёт их сам — ради этого перенос и делается.
+//! **Existing installations are untouched.** The first migration uses a marker: if the table
+//! already exists (created by shared migrations), it is marked as applied and NOT run. In a new
+//! project with no tables, the plugin creates them itself—that is the reason for this move.
 use svod_kernel::migrations::Migration;
 
-/// Уведомления пользователей.
+/// User notifications.
 pub const MIGRATIONS: &[Migration] = &[
     Migration::baseline(
     "2026-07-26-000000_notifications_tables",
@@ -29,16 +28,16 @@ ALTER TABLE ONLY notifications
     ADD CONSTRAINT notifications_pkey PRIMARY KEY (id);
 CREATE INDEX idx_notifications_recipient ON notifications USING btree (recipient, created_at DESC);",
     ),
-    // Якорь: что именно произошло внутри объекта. Пусто у всех прежних записей —
-    // они и раньше вели в контейнер, хуже не станет.
+    // Anchor: what exactly happened inside the object. Empty for all existing records; they already
+    // linked to the container, so this is no worse.
     Migration::new(
         "2026-08-18-000000_notifications_anchor",
         "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS anchor uuid;",
     ),
-    // Подписки браузеров на push. Ключ — адрес подписки (endpoint): его выдаёт
-    // push-служба браузера, он же и отзывается, когда подписка протухла.
-    // p256dh и auth храним, хотя сейчас не используем: они понадобятся, если
-    // когда-нибудь начнём слать текст внутри push (см. push.rs, почему не шлём).
+    // Browser push subscriptions. The key is the subscription address (endpoint): it is provided by
+    // the browser's push service and is also revoked when the subscription expires. Store p256dh
+    // and auth, though they are not currently used: they will be needed if we ever start sending
+    // text in the push payload (see push.rs for why we do not).
     Migration::new(
         "2026-08-20-000001_push_subscriptions",
         "CREATE TABLE IF NOT EXISTS push_subscriptions (
