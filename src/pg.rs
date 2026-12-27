@@ -1,8 +1,8 @@
-//! Хранение уведомлений: своя таблица, свои запросы.
+//! Notification storage: its own table and queries.
 //!
-//! Уведомления — блок платформы, но не всякий проект их держит именно так;
-//! поэтому и порт, и обе его реализации принадлежат плагину. Раньше строки и
-//! запросы лежали в общем репозитории продукта рядом с чужими портами.
+//! Notifications are a platform component, but not every project stores them this way. That is why
+//! both the port and its implementations belong to the plugin. Previously, the rows and queries
+//! lived in the product's shared repository alongside unrelated ports.
 use std::{
     collections::HashSet,
     sync::{Arc, RwLock},
@@ -50,7 +50,7 @@ push_subscriptions (endpoint) {
 }
 }
 
-/// Строка уведомления.
+/// A notification row.
 #[derive(Queryable, Selectable, Insertable)]
 #[diesel(table_name = notifications, check_for_backend(diesel::pg::Pg))]
 struct NotifRow {
@@ -95,7 +95,7 @@ impl From<NotifRow> for Notification {
     }
 }
 
-/// Уведомления в Postgres.
+/// Notifications in Postgres.
 pub struct PgNotifications {
     pool: PgPool,
 }
@@ -133,7 +133,7 @@ impl NotificationRepo for PgNotifications {
         delivery_id: Uuid,
         recipient_uid: &str,
         notification: Notification,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<bool> {
         let mut conn = self.pool.get().await.map_err(internal)?;
         conn.transaction::<_, diesel::result::Error, _>(async |conn| {
             let inserted = diesel::insert_into(notification_deliveries::table)
@@ -144,15 +144,16 @@ impl NotificationRepo for PgNotifications {
                 .on_conflict_do_nothing()
                 .execute(conn)
                 .await?;
-            if inserted != 0 {
-                let mut row = NotifRow::from(notification);
-                row.recipient_uid = Some(recipient_uid.to_owned());
-                diesel::insert_into(notifications::table)
-                    .values(row)
-                    .execute(conn)
-                    .await?;
+            if inserted == 0 {
+                return Ok(false);
             }
-            Ok(())
+            let mut row = NotifRow::from(notification);
+            row.recipient_uid = Some(recipient_uid.to_owned());
+            diesel::insert_into(notifications::table)
+                .values(row)
+                .execute(conn)
+                .await?;
+            Ok(true)
         })
         .await
         .map_err(internal)
@@ -221,9 +222,9 @@ impl NotificationRepo for PgNotifications {
         let mut conn = self.pool.get().await.map_err(internal)?;
         let rows: Vec<NotifRow> = inbox!(uid, recipient)
             .select(NotifRow::as_select())
-            // Свежие сначала — по времени события, а не по времени вставки:
-            // пачка уведомлений пишется одним запросом и получает ОДИН
-            // `created_at`, из-за чего порядок внутри пачки был произволен.
+            // Newest first, by event time rather than insertion time: a batch of notifications is
+            // written in one query and gets a single `created_at`, so the order within a batch used
+            // to be arbitrary.
             .order((
                 notifications::occurred_at.desc(),
                 notifications::created_at.desc(),
@@ -280,7 +281,7 @@ impl NotificationRepo for PgNotifications {
     }
 }
 
-/// Уведомления в памяти (демо и тесты).
+/// In-memory notifications (for demos and tests).
 #[derive(Default)]
 pub struct MemNotifications {
     inbox: RwLock<MemInbox>,
@@ -316,17 +317,18 @@ impl NotificationRepo for MemNotifications {
         delivery_id: Uuid,
         recipient_uid: &str,
         notification: Notification,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<bool> {
         let mut inbox = self.inbox.write().map_err(internal)?;
-        if inbox
+        if !inbox
             .deliveries
             .insert((delivery_id, recipient_uid.to_owned()))
         {
-            inbox
-                .rows
-                .push((Some(recipient_uid.to_owned()), notification));
+            return Ok(false);
         }
-        Ok(())
+        inbox
+            .rows
+            .push((Some(recipient_uid.to_owned()), notification));
+        Ok(true)
     }
 
     async fn list_push_subscriptions(&self, uid: &str) -> ApiResult<Vec<PushSubscription>> {
@@ -361,8 +363,8 @@ impl NotificationRepo for MemNotifications {
         recipient: &str,
     ) -> ApiResult<Vec<Notification>> {
         let g = self.inbox.read().map_err(internal)?;
-        // Свежие сначала — по времени события. Добавленные позже идут раньше при
-        // равном времени (обход с конца + устойчивая сортировка), как и в базе.
+        // Newest first, by event time. When event times match, later additions come first (reverse
+        // iteration and stable sorting), as in the database.
         let mut v: Vec<Notification> = g
             .rows
             .iter()
@@ -415,7 +417,7 @@ impl NotificationRepo for MemNotifications {
     }
 }
 
-/// Реализация порта под выбранное хранилище.
+/// Port implementation for the selected storage backend.
 pub fn store(storage: &Storage) -> Arc<dyn NotificationRepo> {
     match storage {
         Storage::Postgres(pool) => Arc::new(PgNotifications { pool: pool.clone() }),
@@ -444,11 +446,16 @@ mod tests {
         };
         let row = notification("old-login");
         let id = row.id;
-        repo.insert_once(delivery, "first", row).await?;
-        repo.insert_once(delivery, "second", notification("other"))
-            .await?;
-        repo.insert_once(delivery, "first", notification("renamed"))
-            .await?;
+        assert!(repo.insert_once(delivery, "first", row).await?);
+        assert!(
+            repo.insert_once(delivery, "second", notification("other"))
+                .await?
+        );
+        assert!(
+            !repo
+                .insert_once(delivery, "first", notification("renamed"))
+                .await?
+        );
 
         let public = notification("old-login");
         let public_id = public.id;
@@ -481,8 +488,11 @@ mod tests {
             [(id, false)]
         );
         repo.clear_notifications_for("first", "renamed").await?;
-        repo.insert_once(delivery, "first", notification("renamed"))
-            .await?;
+        assert!(
+            !repo
+                .insert_once(delivery, "first", notification("renamed"))
+                .await?
+        );
         assert!(
             repo.list_notifications_for("first", "renamed")
                 .await?

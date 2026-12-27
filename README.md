@@ -1,26 +1,29 @@
 # svod-plugin-notifications
 
-Реализация за портом платформы. Совместимость с ядром объявлена в паспорте
-(`PluginManifest`) и проверяется на старте, а не в проде.
+Implemented behind the platform port. Kernel compatibility is declared in the manifest
+(`PluginManifest`) and checked at startup, not in production.
 
-При сборке из исходников разместите `svod-kernel` версии `0.4` рядом с этим
-репозиторием. Все плагины продукта должны использовать одну копию ядра.
+When building from source, place `svod-kernel` version `0.4` next to this
+repository. All application plugins must use the same copy of the kernel.
 
-## Подключение каналов
+## Channel Setup
 
-Зарегистрируйте `NotificationsPlugin::core()`. Он сохраняет уведомления, публикует
-адресные live-события для публичных событий и добавляет маршруты `/notifications*`.
-Чтобы сохранить доставку через Web Push и почту, зарегистрируйте оба плагина
-отдельно. Telegram подключается независимо от них.
+Register `NotificationsPlugin::core()`. It stores notifications, publishes
+targeted live events for public events, and adds `/notifications*` routes.
+Register `EmailNotificationsPlugin` to send through the `Mailer` port.
+For process-based channels, set `default-features = false` and provide
+`dyn DeliveryChannels`. The port receives the message and resolved logins,
+not broadcast events. Products that use the built-in Web Push and Telegram
+clients must keep the `static-channels` feature enabled.
 
-| Плагин | Идентификатор | Настройка |
+| Plugin | Identifier | Configuration |
 | --- | --- | --- |
-| `WebPushNotificationsPlugin` | `notifications-web-push` | Ключи `VAPID_PUBLIC_KEY` и `VAPID_PRIVATE_KEY`, контакт `VAPID_CONTACT`. Добавляет `/push/*` и их описание в OpenAPI. |
-| `EmailNotificationsPlugin` | `notifications-email` | Настройки почты и реализация `Mailer` в приложении. `NOTIFY_LINK_TEMPLATE` может добавить ссылку на объект. |
-| `TelegramNotificationsPlugin` | `notifications-telegram` | Токен бота и явное соответствие логинов Свода числовым `chat_id`. HTTP-маршрутов не добавляет. |
+| `WebPushNotificationsPlugin` | `notifications-web-push` | Keys `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY`, contact `VAPID_CONTACT`. Adds `/push/*` and their descriptions to OpenAPI. |
+| `EmailNotificationsPlugin` | `notifications-email` | Email settings and the application's `Mailer` implementation. `NOTIFY_LINK_TEMPLATE` can add a link to an object. |
+| `TelegramNotificationsPlugin` | `notifications-telegram` | Bot token and explicit mapping of SVOD logins to numeric `chat_id` values. Adds no HTTP routes. |
 
-Передайте Telegram-плагину токен из секретов продукта и `BTreeMap<String, i64>`
-с проверенными привязками:
+Pass the Telegram plugin a token from the application's secrets and a `BTreeMap<String, i64>`
+with verified mappings:
 
 ```rust
 let telegram = TelegramNotificationsPlugin::new(&bot_token, chat_ids)?;
@@ -28,34 +31,34 @@ registry.register(Box::new(NotificationsPlugin::core()));
 registry.register(Box::new(telegram));
 ```
 
-Telegram получает текст уведомления только для выбранных адресатов, чей логин
-есть в таблице привязок. Пользователь должен открыть чат с ботом и запустить его;
-для группового чата боту нужны разрешения на отправку. Участники группового чата
-смогут прочитать текст уведомления — не привязывайте такой чат к личному логину,
-если это недопустимо. Почта и Telegram используют очередь платформы, если она
-подключена, иначе отправляют сразу. Если привязка поменялась, задача для старого
-чата не будет отправлена.
+Telegram receives notification text only for selected recipients whose login
+is in the mapping table. The user must open a chat with the bot and start it;
+for a group chat, the bot needs permission to send messages. Group chat members
+can read the notification text—do not map such a chat to a personal login
+if that is unacceptable. Email and Telegram use the platform queue if it is
+connected; otherwise, they send immediately. If a mapping changes, a job for the old
+chat will not be sent.
 
-## Хранилище
+## Storage
 
-Для чтения, отметки и очистки передавайте стабильный UID и текущий логин:
+Pass a stable UID and the current login when reading, marking, and clearing:
 `list_notifications_for(uid, login)`, `mark_notifications_read_for(uid, login)`,
 `mark_notification_read_for(id, uid, login)`, `clear_notifications_for(uid, login)`.
-Приватное уведомление принадлежит UID, даже если его владелец сменил логин.
-Накопленные уведомления по ролям и логинам остаются доступны по логину.
+A private notification belongs to the UID, even if its owner changes their login.
+Accumulated notifications by role and login remain accessible by login.
 
-Если продукт реализует `NotificationRepo`, добавьте `insert_once(delivery_id,
-recipient_uid, notification)`: запись уведомления и ключа доставки должна быть
-атомарной, а очистка уведомлений не должна удалять ключ. В Postgres миграция
-`2026-12-14-000000_notification_deliveries` добавляет UID и таблицу ключей без
-перезаписи накопленных уведомлений. Хранилище в памяти предназначено для демо и
-тестов: ключи в нём не переживают перезапуск.
+If the application implements `NotificationRepo`, add `insert_once(delivery_id,
+recipient_uid, notification)`: inserting the notification and delivery key must be
+atomic, and clearing notifications must not delete the key. In Postgres, migration
+`2026-12-14-000000_notification_deliveries` adds the UID and key table without
+overwriting accumulated notifications. In-memory storage is intended for demos and
+tests: its keys do not survive a restart.
 
-## Обновление почтовой очереди
+## Email Queue Upgrade
 
-До обновления остановите приём событий, создающих `notifications.email`, и дайте
-старым воркерам обработать задания без поля `card` или с `card: null`. В очереди
-Postgres их можно найти так:
+Before upgrading, stop accepting events that create `notifications.email` and let
+old workers process jobs without the `card` field or with `card: null`. In the
+Postgres queue, find them as follows:
 
 ```sql
 SELECT id, attempts, locked_at, last_error
@@ -66,8 +69,8 @@ WHERE CASE WHEN kind = 'notifications.email'
 END;
 ```
 
-Разберите окончательно неудачные задания до переключения: проверьте причину и
-повторите их старым воркером после исправления. Не удаляйте задания ради обновления.
-Когда таких заданий больше нет, остановите старые воркеры и запустите новую
-версию с `EmailNotificationsPlugin`. Новая версия читает задания с карточкой,
-в том числе созданные до обновления; старые воркеры не читают новый формат.
+Resolve permanently failed jobs before switching: check the reason and
+retry them with the old worker after fixing the issue. Do not delete jobs for the upgrade.
+When no such jobs remain, stop the old workers and start the new
+version with `EmailNotificationsPlugin`. The new version reads jobs with a card,
+including those created before the upgrade; old workers cannot read the new format.

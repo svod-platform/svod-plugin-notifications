@@ -1,15 +1,15 @@
-//! Описание маршрутов и DTO уведомлений для OpenAPI.
+//! Descriptions of notification routes and DTOs for OpenAPI.
 //!
-//! Пути и схемы объявляет тот, кто их создаёт, а хост только склеивает: новый
-//! проект собирает спеку из своих плагинов, не правя общий код.
+//! Routes and schemas are declared by whoever creates them; the host only combines them. A new
+//! project builds the spec from its own plugins without changing shared code.
 use utoipa::OpenApi;
 
 #[derive(OpenApi)]
 #[openapi(
-    // Раздел спеки описывает тот, чьи это маршруты: хост не должен знать
-    // названия чужих разделов.
+    // A spec section describes whose routes they are; the host should not need to know the names of
+    // other sections.
     tags(
-        (name = "notifications", description = "Уведомления пользователя"),
+        (name = "notifications", description = "User notifications"),
     ),
     paths(
         crate::list_notifications,
@@ -21,6 +21,7 @@ use utoipa::OpenApi;
 )]
 pub struct PluginApi;
 
+#[cfg(feature = "static-channels")]
 #[derive(OpenApi)]
 #[openapi(
     paths(

@@ -1,4 +1,4 @@
-//! Доставка уведомлений по почте через очередь и почтовый порт платформы.
+//! Deliver notifications by email through the queue and the platform's mail port.
 use std::sync::Arc;
 
 use axum::Router;
@@ -13,14 +13,14 @@ use svod_kernel::{
 };
 use uuid::Uuid;
 
-/// Доставка уведомлений по почте.
+/// Deliver notifications by email.
 pub struct EmailNotificationsPlugin;
 svod_kernel::port!(EmailNotificationsPlugin, "EmailNotifications");
 
 #[async_trait::async_trait]
 impl Plugin for EmailNotificationsPlugin {
     fn manifest(&self) -> PluginManifest {
-        crate::channel_manifest("notifications-email", "Уведомления по почте", &[Self::NAME])
+        crate::channel_manifest("notifications-email", "Email notifications", &[Self::NAME])
     }
 
     async fn provide_ports(&self, platform: &mut Platform) -> anyhow::Result<()> {
@@ -40,10 +40,9 @@ impl Plugin for EmailNotificationsPlugin {
                 Arc::new(move |payload| {
                     let state = state.upgrade();
                     Box::pin(async move {
-                        let state =
-                            state.ok_or_else(|| anyhow::anyhow!("платформа остановлена"))?;
+                        let state = state.ok_or_else(|| anyhow::anyhow!("platform stopped"))?;
                         let letter: Letter = serde_json::from_slice(&payload)?;
-                        // Настройки меняются, пока письмо ждёт в очереди.
+                        // Settings can change while an email is waiting in the queue.
                         mailer::send_letter(
                             &state,
                             &settings_snapshot::current(&state),
@@ -58,10 +57,10 @@ impl Plugin for EmailNotificationsPlugin {
     }
 }
 
-/// Вид работы: отправка одного письма.
+/// Job type: send one email.
 pub(crate) const EMAIL_JOB: &str = "notifications.email";
 
-/// Письмо в очереди; настройки почты читаются при отправке.
+/// Email queued; mail settings are read at send time.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Letter<C = mailer::Letter> {
     pub to: String,
@@ -73,7 +72,7 @@ fn wants_email(exclude: &[String], ev: &Event, recipient: &str) -> bool {
         || ev.audience_users.iter().any(|u| u == recipient)
 }
 
-// Маршрут интерфейса задаёт продукт в NOTIFY_LINK_TEMPLATE.
+// The product sets the UI route in NOTIFY_LINK_TEMPLATE.
 fn object_link(template: Option<&str>, id: Uuid) -> Option<String> {
     let t = template?.trim();
     (!t.is_empty() && !id.is_nil()).then(|| t.replace("{id}", &id.to_string()))
@@ -81,7 +80,10 @@ fn object_link(template: Option<&str>, id: Uuid) -> Option<String> {
 
 pub(crate) async fn notify(state: &AppState, ev: &Event, recipients: &[String]) {
     let settings = settings_snapshot::current(state);
-    if !settings.email_configured() {
+    if !state
+        .get::<dyn mailer::Mailer>()
+        .is_some_and(|port| port.configured(&settings))
+    {
         return;
     }
     let template = std::env::var("NOTIFY_LINK_TEMPLATE").ok();
@@ -92,12 +94,11 @@ pub(crate) async fn notify(state: &AppState, ev: &Event, recipients: &[String]) 
         lead: if actor.is_empty() {
             String::new()
         } else {
-            format!("Автор действия: {actor}")
+            format!("Action by: {actor}")
         },
         action: object_link(template.as_deref(), ev.object_id)
-            .map(|url| ("Открыть в реестре".to_string(), url)),
-        footnote: "Письмо отправлено автоматически, отвечать на него не нужно. \
-                   Все уведомления собраны в разделе «Уведомления»."
+            .map(|url| ("Open in registry".to_string(), url)),
+        footnote: "This is an automated email. Please do not reply. You can find all your notifications under Notifications."
             .into(),
     };
     for recipient in recipients
@@ -115,7 +116,7 @@ pub(crate) async fn notify(state: &AppState, ev: &Event, recipients: &[String]) 
                 })
                 .await;
             }
-            Err(e) => tracing::warn!("не удалось подготовить почтовое уведомление: {e}"),
+            Err(e) => tracing::warn!("failed to prepare email notification: {e}"),
         }
     }
 }
