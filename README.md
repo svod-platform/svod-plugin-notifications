@@ -74,3 +74,9 @@ retry them with the old worker after fixing the issue. Do not delete jobs for th
 When no such jobs remain, stop the old workers and start the new
 version with `EmailNotificationsPlugin`. The new version reads jobs with a card,
 including those created before the upgrade; old workers cannot read the new format.
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+
+Applications built on SVOD may optionally include the attribution **Powered by SVOD**.
