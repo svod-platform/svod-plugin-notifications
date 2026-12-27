@@ -1,79 +1,63 @@
-# svod-plugin-notifications
+# SVOD Notifications
 
-Implemented behind the platform port. Kernel compatibility is declared in the manifest
-(`PluginManifest`) and checked at startup, not in production.
+An embedded notification inbox and optional delivery channels for applications built on [SVOD](https://github.com/svod-platform). Store notification history, mark messages as read, and deliver targeted notifications through live updates, email, Web Push or Telegram.
 
-When building from source, place `svod-kernel` version `0.4` next to this
-repository. All application plugins must use the same copy of the kernel.
+The application decides who receives a notification and which channels it enables. The core inbox does not need external channels or a Redis server.
 
-## Channel Setup
+## Features
 
-Register `NotificationsPlugin::core()`. It stores notifications, publishes
-targeted live events for public events, and adds `/notifications*` routes.
-Register `EmailNotificationsPlugin` to send through the `Mailer` port.
-For process-based channels, set `default-features = false` and provide
-`dyn DeliveryChannels`. The port receives the message and resolved logins,
-not broadcast events. Products that use the built-in Web Push and Telegram
-clients must keep the `static-channels` feature enabled.
+- PostgreSQL storage, or an in-memory repository for single-process development.
+- Notification history and read/clear operations for the current authenticated user.
+- Optional Event Bus integration for recipient-addressed live events and notification materialization.
+- Role-based or direct recipient expansion for public product events.
+- Stable UID addressing for private notifications, with atomic delivery-key deduplication.
+- Separate, optional delivery plugins instead of hard-coding transports into products.
 
-| Plugin | Identifier | Configuration |
-| --- | --- | --- |
-| `WebPushNotificationsPlugin` | `notifications-web-push` | Keys `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY`, contact `VAPID_CONTACT`. Adds `/push/*` and their descriptions to OpenAPI. |
-| `EmailNotificationsPlugin` | `notifications-email` | Email settings and the application's `Mailer` implementation. `NOTIFY_LINK_TEMPLATE` can add a link to an object. |
-| `TelegramNotificationsPlugin` | `notifications-telegram` | Bot token and explicit mapping of SVOD logins to numeric `chat_id` values. Adds no HTTP routes. |
+## Getting started
 
-Pass the Telegram plugin a token from the application's secrets and a `BTreeMap<String, i64>`
-with verified mappings:
+Install current stable Rust and the PostgreSQL development library (`libpq-dev` on Debian/Ubuntu). SVOD crates are checked out as siblings, using compatible revisions of the same kernel 0.4. This library is built from GitHub source.
+
+```sh
+mkdir svod && cd svod
+for repo in svod-kernel svod-tracing svod-plugin-notifications; do
+  git clone "https://github.com/svod-platform/${repo}.git"
+done
+cd svod-plugin-notifications
+cargo test --all
+```
+
+Add the local dependency (adjust the path for your application layout):
+
+```toml
+svod-plugin-notifications = { path = "../svod-plugin-notifications", default-features = false }
+```
+
+Add the core plugin to the host product:
 
 ```rust
-let telegram = TelegramNotificationsPlugin::new(&bot_token, chat_ids)?;
-registry.register(Box::new(NotificationsPlugin::core()));
-registry.register(Box::new(telegram));
+registry.register(Box::new(svod_plugin_notifications::NotificationsPlugin::core()));
 ```
 
-Telegram receives notification text only for selected recipients whose login
-is in the mapping table. The user must open a chat with the bot and start it;
-for a group chat, the bot needs permission to send messages. Group chat members
-can read the notification text—do not map such a chat to a personal login
-if that is unacceptable. Email and Telegram use the platform queue if it is
-connected; otherwise, they send immediately. If a mapping changes, a job for the old
-chat will not be sent.
+It provides `NotificationRepo` and an authorship handler, and owns its migrations. Provide host storage and an authenticated session layer for HTTP use. Enable the default `static-channels` feature if using the built-in Web Push or Telegram clients.
 
-## Storage
+## Components and API
 
-Pass a stable UID and the current login when reading, marking, and clearing:
-`list_notifications_for(uid, login)`, `mark_notifications_read_for(uid, login)`,
-`mark_notification_read_for(id, uid, login)`, `clear_notifications_for(uid, login)`.
-A private notification belongs to the UID, even if its owner changes their login.
-Accumulated notifications by role and login remain accessible by login.
+| Plugin | ID | Purpose |
+| --- | --- | --- |
+| `NotificationsPlugin::core()` | `notifications` | In-app history, read/clear and optional live event materialization. |
+| `EmailNotificationsPlugin` | `notifications-email` | Send via the application's `Mailer` port. |
+| `WebPushNotificationsPlugin` | `notifications-web-push` | Manage browser subscriptions and issue empty push wake-ups. |
+| `TelegramNotificationsPlugin` | `notifications-telegram` | Deliver to explicitly mapped Telegram chats. |
 
-If the application implements `NotificationRepo`, add `insert_once(delivery_id,
-recipient_uid, notification)`: inserting the notification and delivery key must be
-atomic, and clearing notifications must not delete the key. In Postgres, migration
-`2026-12-14-000000_notification_deliveries` adds the UID and key table without
-overwriting accumulated notifications. In-memory storage is intended for demos and
-tests: its keys do not survive a restart.
+The default host mounts the inbox at `/api/v1/notifications` with GET/DELETE, POST `/api/v1/notifications/read` and POST `/api/v1/notifications/{id}/read`. The Web Push plugin adds `/api/v1/push/*` endpoints. OpenAPI contributions are included by the host.
 
-## Email Queue Upgrade
+## Documentation
 
-Before upgrading, stop accepting events that create `notifications.email` and let
-old workers process jobs without the `card` field or with `card: null`. In the
-Postgres queue, find them as follows:
+- [Integration and delivery guide](docs/guide.md): create notifications, connect each channel, configure clients and operate the inbox.
+- [Email queue upgrade](docs/email-queue-upgrade.md): required migration procedure for older queued email jobs.
+- [Personal event subscriptions](https://github.com/svod-platform/svod-plugin-event-notifications) and [authenticated live streaming](https://github.com/svod-platform/svod-plugin-sse) are separate plugins.
 
-```sql
-SELECT id, attempts, locked_at, last_error
-FROM jobs
-WHERE CASE WHEN kind = 'notifications.email'
-    THEN convert_from(payload, 'UTF8')::jsonb ->> 'card' IS NULL
-    ELSE false
-END;
-```
-
-Resolve permanently failed jobs before switching: check the reason and
-retry them with the old worker after fixing the issue. Do not delete jobs for the upgrade.
-When no such jobs remain, stop the old workers and start the new
-version with `EmailNotificationsPlugin`. The new version reads jobs with a card,
-including those created before the upgrade; old workers cannot read the new format.
+See the [SVOD workspace setup and dependency map](https://github.com/svod-platform/.github/blob/main/docs/workspace.md) for the full source checkout.
 
 ## License
 
